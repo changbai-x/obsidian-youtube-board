@@ -8,12 +8,15 @@ const {
   Setting,
   TFile,
   TFolder,
+  addIcon,
   normalizePath,
   requestUrl
 } = require('obsidian');
 
 const VIEW_TYPE_YT_BOARD = 'youtube-board-view';
 const VIEW_TYPE_YT_PLAYER = 'youtube-player-view';
+const ICON_YT_BOARD = 'youtube-board-icon';
+const SVG_YT_BOARD = '<rect x="8" y="20" width="84" height="60" rx="16" ry="16" fill="none" stroke="currentColor" stroke-width="7"/><polygon points="41,35 67,50 41,65" fill="currentColor"/>';
 
 const DEFAULT_SETTINGS = {
   ytDlpPath: 'yt-dlp',
@@ -420,7 +423,7 @@ class YouTubeBoardView extends ItemView {
 
   getViewType() { return VIEW_TYPE_YT_BOARD; }
   getDisplayText() { return 'YouTube Board'; }
-  getIcon() { return 'youtube'; }
+  getIcon() { return ICON_YT_BOARD; }
 
   async onOpen() {
     this.contentEl.empty();
@@ -1098,11 +1101,12 @@ class YouTubeBoardPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this.yt = new YouTubeClient(this);
+    addIcon(ICON_YT_BOARD, SVG_YT_BOARD);
 
     this.registerView(VIEW_TYPE_YT_BOARD, (leaf) => new YouTubeBoardView(leaf, this));
     this.registerView(VIEW_TYPE_YT_PLAYER, (leaf) => new YouTubePlayerView(leaf, this));
 
-    this.addRibbonIcon('youtube', 'Open YouTube Board', () => void this.activateBoardView());
+    this.addRibbonIcon(ICON_YT_BOARD, 'Open YouTube Board', () => void this.activateBoardView());
     this.addCommand({
       id: 'open-youtube-board',
       name: 'Open YouTube Board',
