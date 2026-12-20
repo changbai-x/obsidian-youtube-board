@@ -612,3 +612,43 @@
   padding: 2px 6px;
   color: var(--text-muted);
 }
+
+.yt-badge-watch {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  font-size: 0.69em;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: #fff;
+  backdrop-filter: blur(4px);
+}
+
+.yt-badge-watch.is-done {
+  background: rgba(34, 160, 70, 0.92);
+}
+
+.yt-badge-watch.is-doing {
+  background: rgba(0, 145, 234, 0.92);
+}
+
+.yt-badge-watch.is-todo {
+  background: rgba(20, 22, 28, 0.68);
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.yt-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.yt-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--interactive-accent);
+}

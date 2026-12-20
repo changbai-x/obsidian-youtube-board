@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   dailyBlockedIds: [],
   dailyBlockedChannels: [],
   dailyAiRerank: true,
+  watchProgressById: {},
   playbackRate: 1,
   transcribeMode: 'cloud',
   cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
@@ -921,8 +922,18 @@ class YouTubeBoardView extends ItemView {
 
       const savedPath = this.localById.get(item.videoId);
       if (savedPath) coverWrap.createSpan({ cls: 'yt-badge-saved', text: '已入库' });
+      const watch = this.plugin.getWatchState(item.videoId, item.duration);
+      const watchCls = watch.completed ? 'is-done' : (watch.progress > 0 ? 'is-doing' : 'is-todo');
+      const watchLabel = watch.completed
+        ? '已看完'
+        : (watch.progress > 0 ? (watch.percent > 0 ? `学习中 ${watch.percent}%` : '学习中') : '未开始看');
+      coverWrap.createSpan({ cls: `yt-badge-watch ${watchCls}`, text: watchLabel });
       const dur = formatDuration(item.duration);
       if (dur) coverWrap.createSpan({ cls: 'yt-badge-duration', text: dur });
+      if (watch.percent > 0) {
+        const track = coverWrap.createSpan({ cls: 'yt-progress-track' });
+        track.createSpan({ cls: 'yt-progress-fill' }).style.width = `${watch.percent}%`;
+      }
 
       const body = card.createDiv({ cls: 'yt-card-body' });
       body.createDiv({ cls: 'yt-card-title', text: item.title, attr: { title: item.title } });
@@ -944,6 +955,15 @@ class YouTubeBoardView extends ItemView {
           this.scanLocalNotes();
           this.render();
         }
+      });
+      const toggleDoneBtn = actions.createEl('button', {
+        cls: 'yt-btn-subtle',
+        text: watch.completed ? '标未看' : '标已看完'
+      });
+      toggleDoneBtn.addEventListener('click', async () => {
+        const next = !watch.completed;
+        await this.plugin.updateWatchProgress(item.videoId, next ? item.duration : 0, item.duration, next);
+        this.render();
       });
       if (this.activeTab === 'daily') {
         const dislikeBtn = actions.createEl('button', { cls: 'yt-btn-subtle', text: '不感兴趣' });
@@ -1063,6 +1083,19 @@ class YouTubePlayerView extends ItemView {
     const toolbar = root.createDiv({ cls: 'yt-player-toolbar' });
     toolbar.createDiv({ cls: 'yt-player-title', text: this.detail.title });
     const actions = toolbar.createDiv({ cls: 'yt-player-actions' });
+    const curWatch = this.plugin.getWatchState(this.detail.videoId, this.detail.duration);
+    const doneBtn = actions.createEl('button', {
+      text: curWatch.completed ? '✓ 已看完' : '标已看完',
+      attr: { type: 'button', 'aria-pressed': String(curWatch.completed) }
+    });
+    doneBtn.addEventListener('click', async () => {
+      const dur = Number(this.videoEl?.duration || this.detail.duration || 0);
+      const next = !this.plugin.getWatchState(this.detail.videoId, dur).completed;
+      await this.plugin.updateWatchProgress(this.detail.videoId, next ? dur : 0, dur, next);
+      doneBtn.textContent = next ? '✓ 已看完' : '标已看完';
+      doneBtn.setAttr('aria-pressed', String(next));
+      new Notice(next ? '已标记为「已看完」' : '已重置为「未开始看」');
+    });
     const saveBtn = actions.createEl('button', { cls: 'mod-cta', text: '保存笔记' });
     saveBtn.addEventListener('click', () => void this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, true));
     const regenBtn = actions.createEl('button', { text: '重生成字幕' });
@@ -1082,8 +1115,33 @@ class YouTubePlayerView extends ItemView {
       video.src = this.detail.streamUrl;
       const savedRate = Number(this.plugin.settings.playbackRate || 1);
       video.playbackRate = savedRate;
-      video.addEventListener('loadedmetadata', () => { video.playbackRate = Number(this.plugin.settings.playbackRate || 1); });
-      video.addEventListener('timeupdate', () => this.syncSubtitleHighlight(video.currentTime));
+      video.addEventListener('loadedmetadata', () => {
+        video.playbackRate = Number(this.plugin.settings.playbackRate || 1);
+        const saved = this.plugin.getWatchState(this.detail.videoId, video.duration || this.detail.duration);
+        if (!saved.completed && saved.progress > 5 && saved.progress < video.duration - 5) {
+          video.currentTime = saved.progress;
+        }
+      });
+      let lastSaveAt = 0;
+      const persistWatch = (completedOverride = null) => {
+        const dur = Number(video.duration || this.detail.duration || 0);
+        if (!Number.isFinite(dur) || dur <= 0) return;
+        void this.plugin.updateWatchProgress(this.detail.videoId, Number(video.currentTime || 0), dur, completedOverride);
+      };
+      video.addEventListener('timeupdate', () => {
+        this.syncSubtitleHighlight(video.currentTime);
+        if (Date.now() - lastSaveAt > 5000 && !video.paused) {
+          lastSaveAt = Date.now();
+          persistWatch(null);
+        }
+      });
+      video.addEventListener('pause', () => persistWatch(null));
+      video.addEventListener('ended', () => {
+        persistWatch(true);
+        doneBtn.textContent = '✓ 已看完';
+        doneBtn.setAttr('aria-pressed', 'true');
+        new Notice('🎉 已自动标记为「已看完」');
+      });
       this.videoEl = video;
     } else {
       const iframe = stage.createEl('iframe', {
@@ -1454,6 +1512,43 @@ class YouTubeBoardPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  getWatchState(videoId, fallbackDuration = 0) {
+    const map = this.settings.watchProgressById && typeof this.settings.watchProgressById === 'object'
+      ? this.settings.watchProgressById
+      : {};
+    const rec = videoId ? map[videoId] : null;
+    const duration = Number(rec?.duration || fallbackDuration || 0);
+    const progress = Number(rec?.progress || 0);
+    const ratio = duration > 0 ? Math.min(1, progress / duration) : 0;
+    const completed = Boolean(rec?.completed === true || (rec?.completed !== false && duration > 0 && ratio >= 0.9));
+    return {
+      progress: completed && duration > 0 ? duration : progress,
+      duration,
+      percent: completed ? 100 : Math.round(ratio * 100),
+      completed
+    };
+  }
+
+  async updateWatchProgress(videoId, progress, duration, completedOverride = null) {
+    if (!videoId) return;
+    if (!this.settings.watchProgressById || typeof this.settings.watchProgressById !== 'object') {
+      this.settings.watchProgressById = {};
+    }
+    const dur = Math.max(0, Number(duration || 0));
+    const prog = Math.max(0, Number(progress || 0));
+    const prev = this.settings.watchProgressById[videoId] || {};
+    const completed = completedOverride === true
+      ? true
+      : (completedOverride === false ? false : Boolean(prev.completed || (dur > 0 && prog / dur >= 0.9)));
+    this.settings.watchProgressById[videoId] = {
+      progress: completed ? (dur || prog) : prog,
+      duration: dur || Number(prev.duration || 0),
+      completed,
+      updatedAt: Date.now()
+    };
+    await this.saveSettings();
   }
 
   async saveSettings() {
