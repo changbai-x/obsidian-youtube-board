@@ -161,9 +161,20 @@ class YouTubeClient {
     return args;
   }
 
+  resolveYtDlpBin() {
+    const custom = (this.plugin.settings.ytDlpPath || '').trim();
+    if (custom && custom !== 'yt-dlp') return custom;
+    try {
+      const { fs, os, path } = this.getNodeMods();
+      const localBin = path.join(os.homedir(), '.local', 'bin', 'yt-dlp');
+      if (fs.existsSync(localBin)) return localBin;
+    } catch (_) {}
+    return custom || 'yt-dlp';
+  }
+
   execYtDlp(args, timeoutMs = 45000) {
     const { execFile } = this.getNodeMods();
-    const bin = (this.plugin.settings.ytDlpPath || 'yt-dlp').trim() || 'yt-dlp';
+    const bin = this.resolveYtDlpBin();
     return new Promise((resolve, reject) => {
       execFile(bin, args, { timeout: timeoutMs, maxBuffer: 30 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err && !stdout) {
@@ -279,29 +290,80 @@ class YouTubeClient {
       }));
   }
 
-  async fetchVideoDetailAndStream(videoId) {
+  async fetchVideoDetailAndStream(videoId, fallbackItem = null) {
     if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
       await this.detectLoggedInBrowser();
     }
     const url = `https://www.youtube.com/watch?v=${videoId}`;
-    const res = await this.execYtDlp(
-      [
-        ...this.getBaseArgs(),
-        '-f', 'best[ext=mp4][height<=720]/best[ext=mp4]/best',
-        '--dump-single-json',
-        url
-      ],
-      45000
-    );
-    const data = JSON.parse(res.stdout.trim());
+    const base = this.getBaseArgs();
+    const parseJsonLine = (raw) => {
+      const lines = String(raw || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{'));
+      if (!lines.length) return null;
+      const obj = JSON.parse(lines[lines.length - 1]);
+      return obj && typeof obj === 'object' ? obj : null;
+    };
+
+    let data = null;
+    try {
+      const res = await this.execYtDlp(
+        [
+          ...base,
+          '--js-runtimes', 'node',
+          '-f', 'best[ext=mp4][height<=720]/best[ext=mp4]/best',
+          '--dump-single-json',
+          url
+        ],
+        45000
+      );
+      data = parseJsonLine(res.stdout);
+    } catch (_) {
+      data = null;
+    }
+
+    if (!data) {
+      try {
+        const resMeta = await this.execYtDlp(
+          [
+            ...base,
+            '--js-runtimes', 'node',
+            '--ignore-no-formats-error',
+            '--skip-download',
+            '--dump-single-json',
+            url
+          ],
+          45000
+        );
+        data = parseJsonLine(resMeta.stdout);
+      } catch (_) {
+        data = null;
+      }
+    }
+
+    if (!data) {
+      if (fallbackItem) {
+        return {
+          videoId,
+          title: String(fallbackItem.title || videoId),
+          channel: String(fallbackItem.channel || 'YouTube 频道'),
+          desc: '',
+          duration: Number(fallbackItem.duration || 0),
+          cover: String(fallbackItem.cover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
+          streamUrl: '',
+          url,
+          subtitles: { lang: '', langDoc: '', lines: [] }
+        };
+      }
+      throw new Error('未能获取视频详情，请确认 yt-dlp 版本与网络代理状态');
+    }
+
     const subtitles = await this.extractSubtitlesFromInfo(data);
     return {
       videoId,
-      title: String(data.title || videoId),
-      channel: String(data.channel || data.uploader || 'YouTube 频道'),
+      title: String(data.title || fallbackItem?.title || videoId),
+      channel: String(data.channel || data.uploader || fallbackItem?.channel || 'YouTube 频道'),
       desc: String(data.description || ''),
-      duration: Number(data.duration || 0),
-      cover: String(data.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
+      duration: Number(data.duration || fallbackItem?.duration || 0),
+      cover: String(data.thumbnail || fallbackItem?.cover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
       streamUrl: String(data.url || ''),
       url,
       subtitles
@@ -309,9 +371,10 @@ class YouTubeClient {
   }
 
   async extractSubtitlesFromInfo(info) {
+    if (!info || typeof info !== 'object') return { lang: '', langDoc: '', lines: [] };
     const manual = info.subtitles || {};
     const auto = info.automatic_captions || {};
-    const prefer = ['zh-Hans', 'zh-CN', 'zh', 'en', 'en-US', 'en-GB'];
+    const prefer = ['zh-Hans', 'zh-CN', 'zh-Hant', 'zh-TW', 'zh-HK', 'zh', 'en', 'en-US', 'en-GB'];
     let picked = null;
     let lang = '';
 
@@ -794,7 +857,7 @@ class YouTubePlayerView extends ItemView {
     tip.style.margin = '20px';
 
     try {
-      const detail = await this.plugin.yt.fetchVideoDetailAndStream(this.videoItem.videoId);
+      const detail = await this.plugin.yt.fetchVideoDetailAndStream(this.videoItem.videoId, this.videoItem);
       if (token !== this.loadToken) return;
       this.detail = detail;
       const localState = await this.plugin.loadExistingNoteState(detail);
@@ -1170,7 +1233,7 @@ class YouTubeBoardPlugin extends Plugin {
   async createNoteFromVideo(item) {
     const notice = new Notice('正在拉取 YouTube 视频详情与字幕...', 0);
     try {
-      const detail = await this.yt.fetchVideoDetailAndStream(item.videoId);
+      const detail = await this.yt.fetchVideoDetailAndStream(item.videoId, item);
       const local = await this.loadExistingNoteState(detail);
       notice.hide();
       await this.saveVideoNote(detail, detail.subtitles, local.thoughts, true);
@@ -1248,8 +1311,9 @@ class YouTubeBoardPlugin extends Plugin {
       });
 
     try {
-      await runExec(this.settings.ytDlpPath || 'yt-dlp', [
+      await runExec(this.yt.resolveYtDlpBin(), [
         ...this.yt.getBaseArgs(),
+        '--js-runtimes', 'node',
         '-f', 'bestaudio',
         '-x', '--audio-format', 'mp3', '--audio-quality', '9',
         '-o', audioOut,
