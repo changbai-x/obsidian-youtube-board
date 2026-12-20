@@ -32,6 +32,7 @@ const DEFAULT_SETTINGS = {
   cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
   cloudAsrApiKey: 'magpie-local',
   cloudAsrModel: 'minimax-code/MiniMax-Transcribe',
+  translateModel: 'group/dispatch-free-text',
   whisperBinPath: '/home/changbai/.local/share/whisper-cpp/whisper-cli',
   whisperModelPath: '/home/changbai/.local/share/whisper-cpp/ggml-base-q5_1.bin',
   whisperLanguage: 'auto'
@@ -1019,6 +1020,11 @@ class YouTubePlayerView extends ItemView {
       this.autoFollow = cb.checked;
       if (this.autoFollow) { this.userScrollPauseUntil = 0; this.scrollToActiveSubtitle(true); }
     });
+    const isChinese = /^zh/i.test(String(this.subtitleRes.lang || ''));
+    if (this.subtitleRes.lines.length > 0 && !isChinese && !this.subtitleRes.isBilingual) {
+      const trBtn = subActions.createEl('button', { text: '译为中文' });
+      trBtn.addEventListener('click', () => void this.runTranslateToZh());
+    }
     const jumpBtn = subActions.createEl('button', { text: '回到当前句' });
     jumpBtn.addEventListener('click', () => { this.userScrollPauseUntil = 0; this.scrollToActiveSubtitle(true); });
 
@@ -1210,6 +1216,57 @@ class YouTubePlayerView extends ItemView {
       await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
       this.renderVertical();
       new Notice(`✅ 已生成 ${res.lines.length} 条字幕并保存笔记`);
+    } catch (err) {
+      this.stopTranscribeTimer();
+      if (this.transcribeState) {
+        this.transcribeState.error = err.message;
+        this.renderTranscribePanel();
+      }
+    } finally {
+      this.isTranscribing = false;
+    }
+  }
+
+  async runTranslateToZh() {
+    if (this.isTranscribing || !this.detail || !this.subtitleRes.lines.length) return;
+    this.isTranscribing = true;
+    const origLines = this.subtitleRes.lines.map((l) => ({ ...l }));
+    this.transcribeState = {
+      modeLabel: 'AI 字幕翻译',
+      stageText: '准备调用本机 Magpie 翻译...',
+      percent: 5,
+      startedAt: Date.now(),
+      error: ''
+    };
+    this.renderTranscribePanel();
+    if (typeof setInterval === 'function') {
+      this.transcribeTimer = setInterval(() => { this.renderTranscribePanel(); }, 1000);
+    }
+
+    try {
+      const zhLines = await this.plugin.translateSubtitleLines(origLines, (upd) => {
+        if (this.transcribeState) {
+          this.transcribeState.stageText = upd.text;
+          this.transcribeState.percent = upd.percent;
+          this.renderTranscribePanel();
+        }
+      });
+      this.stopTranscribeTimer();
+      this.transcribeState = null;
+      this.renderTranscribePanel();
+      this.subtitleRes = {
+        lang: `${this.subtitleRes.lang || 'orig'}+zh`,
+        langDoc: `${this.subtitleRes.lang || '原声'} + 中文 (AI双语)`,
+        isBilingual: true,
+        lines: origLines.map((l, i) => ({
+          ...l,
+          content: zhLines[i] ? `${l.content}｜${zhLines[i]}` : l.content
+        }))
+      };
+      this.activeSubIdx = -1;
+      await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
+      this.renderVertical();
+      new Notice(`✅ 已完成 ${origLines.length} 条字幕中英双语翻译`);
     } catch (err) {
       this.stopTranscribeTimer();
       if (this.transcribeState) {
@@ -1462,6 +1519,61 @@ class YouTubeBoardPlugin extends Plugin {
       })
     };
   }
+
+  async translateSubtitleLines(lines, onProgress) {
+    const baseUrl = (this.settings.cloudAsrBaseUrl || '').trim().replace(/\/+$/, '');
+    const apiKey = (this.settings.cloudAsrApiKey || '').trim();
+    const model = (this.settings.translateModel || DEFAULT_SETTINGS.translateModel).trim();
+    const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    const BATCH = 40;
+    const totalBatches = Math.ceil(lines.length / BATCH);
+    const out = new Array(lines.length).fill('');
+
+    for (let b = 0; b < totalBatches; b++) {
+      const start = b * BATCH;
+      const slice = lines.slice(start, start + BATCH);
+      const numbered = slice.map((l, idx) => `${idx + 1}. ${l.content}`).join('\n');
+      onProgress({
+        text: `正在翻译第 ${b + 1} / ${totalBatches} 批字幕...`,
+        percent: Math.round((b / totalBatches) * 90) + 5
+      });
+
+      const resp = await requestUrl({
+        url: endpoint,
+        method: 'POST',
+        throw: false,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          messages: [
+            {
+              role: 'system',
+              content: '你是专业字幕翻译员。把用户提供的编号字幕逐条翻译为自然、简洁的简体中文。严格按相同的「编号. 中文译文」格式每行输出一条，不要添加任何解释、前言或多余空行。'
+            },
+            { role: 'user', content: numbered }
+          ]
+        })
+      });
+      if (resp.status < 200 || resp.status >= 300) {
+        throw new Error(`翻译接口报错 (${resp.status})：${String(resp.text || '').slice(0, 120)}`);
+      }
+      const content = String(resp.json?.choices?.[0]?.message?.content || '').trim();
+      const rawLines = content.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      for (const line of rawLines) {
+        const m = line.match(/^(\d+)[\.\、\)\]]\s*(.+)$/);
+        if (m) {
+          const idx = Number(m[1]) - 1;
+          if (idx >= 0 && idx < slice.length) out[start + idx] = m[2].trim();
+        }
+      }
+    }
+    onProgress({ text: '翻译完成', percent: 100 });
+    return out;
+  }
 }
 
 class YouTubeBoardSettingTab extends PluginSettingTab {
@@ -1521,6 +1633,11 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('AI 转写模型名')
       .addText((t) => t.setValue(this.plugin.settings.cloudAsrModel || '').onChange(async (v) => { this.plugin.settings.cloudAsrModel = v.trim(); await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('字幕 AI 翻译模型名')
+      .setDesc('默认复用 Magpie 零成本文本组 group/dispatch-free-text')
+      .addText((t) => t.setValue(this.plugin.settings.translateModel || DEFAULT_SETTINGS.translateModel).onChange(async (v) => { this.plugin.settings.translateModel = v.trim() || DEFAULT_SETTINGS.translateModel; await this.plugin.saveSettings(); }));
   }
 }
 
