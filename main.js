@@ -28,6 +28,9 @@ const DEFAULT_SETTINGS = {
   defaultTab: 'daily',
   pageSize: 24,
   dailyTopics: 'AI agent engineering, startup founder interview, 英语演讲 深度, 认知科学 深度学习, economics explained, documentary technology',
+  dailyBlockedIds: [],
+  dailyBlockedChannels: [],
+  dailyAiRerank: true,
   playbackRate: 1,
   transcribeMode: 'cloud',
   cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
@@ -306,10 +309,14 @@ class YouTubeClient {
     };
   }
 
-  async fetchDailyRecommendations(limit = 16, batchSeed = 0) {
+  async fetchDailyRecommendations(limit = 16, batchSeed = 0, options = {}) {
     if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
       await this.detectLoggedInBrowser();
     }
+    const blockedIds = new Set(Array.isArray(options.blockedIds) ? options.blockedIds : []);
+    const blockedChannels = new Set(Array.isArray(options.blockedChannels) ? options.blockedChannels : []);
+    const preferredChannels = new Set(Array.isArray(options.preferredChannels) ? options.preferredChannels : []);
+
     const rawTopics = String(this.plugin.settings.dailyTopics || DEFAULT_SETTINGS.dailyTopics)
       .split(/[,，\n]+/)
       .map((s) => s.trim())
@@ -343,33 +350,39 @@ class YouTubeClient {
     };
 
     const tasks = [
-      ...picked.map((t) => runFlat(`ytsearch8:${t}`, 8, t)),
-      runFlat('https://www.youtube.com/', 12, '个性化')
+      ...picked.map((t) => runFlat(`ytsearch10:${t}`, 10, t)),
+      runFlat('https://www.youtube.com/', 16, '个性化')
     ];
     const groups = await Promise.all(tasks);
 
     const seen = new Set();
     const curated = [];
     const filterQuality = (item) => {
-      if (!item || !item.videoId || seen.has(item.videoId)) return false;
+      if (!item || !item.videoId || seen.has(item.videoId) || blockedIds.has(item.videoId)) return false;
+      if (blockedChannels.has(item.channel)) return false;
       const minDur = item.badge === '个性化' ? 300 : 180;
       if (item.duration > 0 && item.duration < minDur) return false;
       if (/抖音|陪玩|擦边|Shorts|#shorts|MV|Lyrics|動態歌詞/i.test(item.title)) return false;
       return true;
     };
 
-    // 交错合并，确保主题与个性化混排均衡
+    // 交错合并，确保主题与个性化混排均衡，并给偏好频道打正反馈分
     const maxLen = Math.max(...groups.map((g) => g.length), 0);
-    for (let i = 0; i < maxLen && curated.length < limit; i++) {
+    for (let i = 0; i < maxLen && curated.length < Math.max(limit, 32); i++) {
       for (const g of groups) {
         const item = g[i];
         if (filterQuality(item)) {
           seen.add(item.videoId);
-          curated.push(item);
-          if (curated.length >= limit) break;
+          const isFavChannel = preferredChannels.has(item.channel);
+          curated.push({
+            ...item,
+            recommendReason: isFavChannel ? '你常看的频道' : '',
+            priorityScore: isFavChannel ? 10 : 0
+          });
         }
       }
     }
+    curated.sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
     return curated;
   }
 
@@ -715,9 +728,23 @@ class YouTubeBoardView extends ItemView {
       this.render();
     }
     try {
-      const items = tab === 'daily'
-        ? await this.plugin.yt.fetchDailyRecommendations(this.plugin.settings.pageSize || 16, this.dailyBatchSeed)
-        : await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
+      const limit = this.plugin.settings.pageSize || 16;
+      let items;
+      if (tab === 'daily') {
+        const preferredChannels = [
+          ...this.localNotes.map((n) => n.channel).filter(Boolean),
+          ...(this.itemsByTab.get('liked') || []).map((x) => x.channel).filter(Boolean),
+          ...(this.itemsByTab.get('watchlater') || []).map((x) => x.channel).filter(Boolean)
+        ];
+        const candidates = await this.plugin.yt.fetchDailyRecommendations(limit, this.dailyBatchSeed, {
+          blockedIds: this.plugin.settings.dailyBlockedIds || [],
+          blockedChannels: this.plugin.settings.dailyBlockedChannels || [],
+          preferredChannels
+        });
+        items = candidates.slice(0, limit);
+      } else {
+        items = await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
+      }
       this.itemsByTab.set(tab, items);
       this.statusText = tab === 'daily'
         ? `每日推荐 · 已精选 ${items.length} 条优质长视频`
@@ -895,6 +922,9 @@ class YouTubeBoardView extends ItemView {
       const meta = body.createDiv({ cls: 'yt-card-meta' });
       meta.createSpan({ cls: 'yt-card-channel', text: item.channel });
       if (item.badge) meta.createSpan({ cls: 'yt-badge', text: item.badge });
+      if (item.recommendReason) {
+        body.createDiv({ cls: 'yt-card-reason', text: `✦ ${item.recommendReason}` });
+      }
 
       const actions = body.createDiv({ cls: 'yt-card-actions' });
       const openBtn = actions.createEl('button', { text: '打开视频' });
@@ -908,6 +938,27 @@ class YouTubeBoardView extends ItemView {
           this.render();
         }
       });
+      if (this.activeTab === 'daily') {
+        const dislikeBtn = actions.createEl('button', { cls: 'yt-btn-subtle', text: '不感兴趣' });
+        dislikeBtn.addEventListener('click', async () => {
+          const list = Array.isArray(this.plugin.settings.dailyBlockedIds) ? [...this.plugin.settings.dailyBlockedIds] : [];
+          if (!list.includes(item.videoId)) list.push(item.videoId);
+          this.plugin.settings.dailyBlockedIds = list.slice(-300);
+          await this.plugin.saveSettings();
+          this.itemsByTab.set('daily', (this.itemsByTab.get('daily') || []).filter((x) => x.videoId !== item.videoId));
+          this.render();
+        });
+        const blockBtn = actions.createEl('button', { cls: 'yt-btn-subtle', text: '屏蔽频道' });
+        blockBtn.addEventListener('click', async () => {
+          const list = Array.isArray(this.plugin.settings.dailyBlockedChannels) ? [...this.plugin.settings.dailyBlockedChannels] : [];
+          if (item.channel && !list.includes(item.channel)) list.push(item.channel);
+          this.plugin.settings.dailyBlockedChannels = list.slice(-150);
+          await this.plugin.saveSettings();
+          this.itemsByTab.set('daily', (this.itemsByTab.get('daily') || []).filter((x) => x.channel !== item.channel));
+          new Notice(`已屏蔽频道：${item.channel}`);
+          this.render();
+        });
+      }
     }
   }
 }
