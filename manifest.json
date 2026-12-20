@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-youtube-board",
+  "name": "YouTube Board",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Obsidian YouTube 学习看板：自动识别浏览器登录 Cookie，集成稍后再看、历史记录、喜欢/订阅、纯净垂直播放器（支持倍速、中英字幕、防抢鼠标滚动与原地写想法）及笔记同步。",
+  "author": "changbai002222-alt",
+  "authorUrl": "https://github.com/changbai002222-alt/obsidian-youtube-board",
+  "isDesktopOnly": true
+}

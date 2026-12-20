@@ -1,0 +1,6 @@
+node_modules/
+data.json
+cookies.txt
+*.log
+*.tmp
+.DS_Store
