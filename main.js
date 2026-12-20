@@ -150,6 +150,7 @@ class YouTubeClient {
     ].filter((c) => fs.existsSync(c.dir));
 
     const results = [];
+    let missingDeps = false;
     for (const c of candidates) {
       try {
         const res = await this.execYtDlp(
@@ -162,24 +163,44 @@ class YouTubeClient {
           ],
           20000
         );
+        const stderr = String(res.stderr || '');
+        if (/secretstorage|no module named|could not find.*cookie|failed to decrypt/i.test(stderr)) {
+          missingDeps = true;
+          const hint = /secretstorage/i.test(stderr)
+            ? '缺少 secretstorage 模块（无法解密 Chrome Cookie）'
+            : stderr.trim().slice(0, 100);
+          results.push(`${c.id}: ${hint}`);
+          continue;
+        }
         const text = res.stdout.trim();
         if (text && text.startsWith('{')) {
           const json = JSON.parse(text);
           if (Array.isArray(json.entries) || json.id === 'WL') {
             this.detectedBrowser = c.id;
-            return { ok: true, browser: c.id, message: `已自动识别 ${c.id} 登录态` };
+            return { ok: true, browser: c.id, missingDeps: false, message: `已自动识别 ${c.id} 登录态` };
           }
         }
         results.push(`${c.id}: 未登录`);
       } catch (e) {
-        results.push(`${c.id}: ${String(e.message || e).slice(0, 80)}`);
+        const msg = String(e.message || e);
+        if (/secretstorage|no module named|failed to decrypt/i.test(msg)) {
+          missingDeps = true;
+          results.push(`${c.id}: 缺少 secretstorage 模块（无法解密 Chrome Cookie）`);
+        } else {
+          results.push(`${c.id}: ${msg.slice(0, 80)}`);
+        }
       }
     }
     this.detectedBrowser = '';
     return {
       ok: false,
       browser: '',
-      message: results.length ? `未检测到已登录 YouTube 的浏览器（${results.join('；')}）` : '未找到可用浏览器配置目录'
+      missingDeps,
+      message: results.length
+        ? (missingDeps
+          ? `浏览器 Cookie 解密失败（${results.join('；')}）`
+          : `未检测到已登录 YouTube 的浏览器（${results.join('；')}）`)
+        : '未找到可用浏览器配置目录'
     };
   }
 
