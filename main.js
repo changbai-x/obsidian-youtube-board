@@ -25,8 +25,9 @@ const DEFAULT_SETTINGS = {
   cookiesFilePath: '',
   saveFolder: '20 认知线/04 摄取源/08 YouTube视频',
   groupByChannel: true,
-  defaultTab: 'watchlater',
+  defaultTab: 'daily',
   pageSize: 24,
+  dailyTopics: 'AI agent engineering, startup founder interview, 英语演讲 深度, 认知科学 深度学习, economics explained, documentary technology',
   playbackRate: 1,
   transcribeMode: 'cloud',
   cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
@@ -291,6 +292,87 @@ class YouTubeClient {
       }));
   }
 
+  mapEntry(e, badge = '') {
+    return {
+      videoId: String(e.id),
+      title: String(e.title),
+      channel: String(e.channel || e.uploader || 'YouTube 频道'),
+      duration: Number(e.duration || 0),
+      cover:
+        (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
+        `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+      url: `https://www.youtube.com/watch?v=${e.id}`,
+      badge
+    };
+  }
+
+  async fetchDailyRecommendations(limit = 16, batchSeed = 0) {
+    if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
+      await this.detectLoggedInBrowser();
+    }
+    const rawTopics = String(this.plugin.settings.dailyTopics || DEFAULT_SETTINGS.dailyTopics)
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const topics = rawTopics.length ? rawTopics : DEFAULT_SETTINGS.dailyTopics.split(',').map((s) => s.trim());
+
+    // 基于日期 + batchSeed 挑选 2 个兴趣主题
+    const dayNum = Math.floor(Date.now() / 86400000) + Number(batchSeed || 0) * 2;
+    const picked = [];
+    for (let i = 0; i < Math.min(2, topics.length); i++) {
+      picked.push(topics[(dayNum + i) % topics.length]);
+    }
+
+    const base = this.getBaseArgs();
+    const runFlat = async (target, end, badge) => {
+      try {
+        const res = await this.execYtDlp(
+          [...base, '--flat-playlist', '--playlist-end', String(end), '--dump-single-json', target],
+          35000
+        );
+        const lines = String(res.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{'));
+        if (!lines.length) return [];
+        const data = JSON.parse(lines[lines.length - 1]);
+        const entries = Array.isArray(data?.entries) ? data.entries : [];
+        return entries
+          .filter((e) => e && e.id && e.title && !String(e.title).startsWith('['))
+          .map((e) => this.mapEntry(e, badge));
+      } catch (_) {
+        return [];
+      }
+    };
+
+    const tasks = [
+      ...picked.map((t) => runFlat(`ytsearch8:${t}`, 8, t)),
+      runFlat('https://www.youtube.com/', 12, '个性化')
+    ];
+    const groups = await Promise.all(tasks);
+
+    const seen = new Set();
+    const curated = [];
+    const filterQuality = (item) => {
+      if (!item || !item.videoId || seen.has(item.videoId)) return false;
+      const minDur = item.badge === '个性化' ? 300 : 180;
+      if (item.duration > 0 && item.duration < minDur) return false;
+      if (/抖音|陪玩|擦边|Shorts|#shorts|MV|Lyrics|動態歌詞/i.test(item.title)) return false;
+      return true;
+    };
+
+    // 交错合并，确保主题与个性化混排均衡
+    const maxLen = Math.max(...groups.map((g) => g.length), 0);
+    for (let i = 0; i < maxLen && curated.length < limit; i++) {
+      for (const g of groups) {
+        const item = g[i];
+        if (filterQuality(item)) {
+          seen.add(item.videoId);
+          curated.push(item);
+          if (curated.length >= limit) break;
+        }
+      }
+    }
+    return curated;
+  }
+
   async fetchVideoDetailAndStream(videoId, fallbackItem = null) {
     if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
       await this.detectLoggedInBrowser();
@@ -496,6 +578,7 @@ class YouTubeBoardView extends ItemView {
     this.loading = false;
     this.statusText = '就绪';
     this.browserStatus = '未检测';
+    this.dailyBatchSeed = 0;
     this.loginWaiting = false;
     this.loginPollTimer = null;
     this.loginPollDeadline = 0;
@@ -632,9 +715,13 @@ class YouTubeBoardView extends ItemView {
       this.render();
     }
     try {
-      const items = await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
+      const items = tab === 'daily'
+        ? await this.plugin.yt.fetchDailyRecommendations(this.plugin.settings.pageSize || 16, this.dailyBatchSeed)
+        : await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
       this.itemsByTab.set(tab, items);
-      this.statusText = `已加载 ${items.length} 条视频`;
+      this.statusText = tab === 'daily'
+        ? `每日推荐 · 已精选 ${items.length} 条优质长视频`
+        : `已加载 ${items.length} 条视频`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.statusText = `拉取失败：${msg}`;
@@ -677,6 +764,7 @@ class YouTubeBoardView extends ItemView {
 
     const tabs = root.createDiv({ cls: 'yt-board-tabs' });
     const tabDefs = [
+      ['daily', '每日推荐'],
       ['watchlater', '稍后再看'],
       ['history', '历史记录'],
       ['liked', '已赞视频'],
@@ -705,6 +793,14 @@ class YouTubeBoardView extends ItemView {
         this.searchQuery = search.value;
         this.renderScrollBody(scrollEl);
       });
+      if (this.activeTab === 'daily') {
+        const nextBatchBtn = toolbar.createEl('button', { text: this.loading ? '推荐中...' : '换一批' });
+        nextBatchBtn.disabled = this.loading;
+        nextBatchBtn.addEventListener('click', () => {
+          this.dailyBatchSeed += 1;
+          void this.loadTab('daily', true);
+        });
+      }
     }
 
     scrollEl = root.createDiv({ cls: 'yt-scroll' });
@@ -798,6 +894,7 @@ class YouTubeBoardView extends ItemView {
       body.createDiv({ cls: 'yt-card-title', text: item.title, attr: { title: item.title } });
       const meta = body.createDiv({ cls: 'yt-card-meta' });
       meta.createSpan({ cls: 'yt-card-channel', text: item.channel });
+      if (item.badge) meta.createSpan({ cls: 'yt-badge', text: item.badge });
 
       const actions = body.createDiv({ cls: 'yt-card-actions' });
       const openBtn = actions.createEl('button', { text: '打开视频' });
@@ -1625,6 +1722,11 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('笔记保存目录')
       .addText((t) => t.setValue(this.plugin.settings.saveFolder || '').onChange(async (v) => { this.plugin.settings.saveFolder = v.trim() || DEFAULT_SETTINGS.saveFolder; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('每日推荐兴趣主题')
+      .setDesc('多个主题用英文或中文逗号分隔，会与 YouTube 个性化首页推荐混排')
+      .addTextArea((t) => t.setValue(this.plugin.settings.dailyTopics || DEFAULT_SETTINGS.dailyTopics).onChange(async (v) => { this.plugin.settings.dailyTopics = v.trim() || DEFAULT_SETTINGS.dailyTopics; await this.plugin.saveSettings(); }));
 
     new Setting(containerEl)
       .setName('AI 转写网关 Base URL（默认本机 Magpie）')
