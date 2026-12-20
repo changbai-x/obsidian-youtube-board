@@ -741,13 +741,20 @@ class YouTubeBoardView extends ItemView {
           blockedChannels: this.plugin.settings.dailyBlockedChannels || [],
           preferredChannels
         });
-        items = candidates.slice(0, limit);
+        if (this.plugin.settings.dailyAiRerank && candidates.length > 0) {
+          this.statusText = '正在用本机 Magpie AI 精排推荐并生成理由...';
+          this.render();
+          items = await this.plugin.rerankDailyWithAi(candidates, this, limit);
+        } else {
+          items = candidates.slice(0, limit);
+        }
       } else {
         items = await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
       }
       this.itemsByTab.set(tab, items);
+      const aiCount = tab === 'daily' ? items.filter((x) => x.recommendReason && x.recommendReason !== '你常看的频道').length : 0;
       this.statusText = tab === 'daily'
-        ? `每日推荐 · 已精选 ${items.length} 条优质长视频`
+        ? (aiCount > 0 ? `每日推荐 · AI 精排 ${items.length} 条优质长视频` : `每日推荐 · 已精选 ${items.length} 条优质长视频`)
         : `已加载 ${items.length} 条视频`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1722,6 +1729,84 @@ class YouTubeBoardPlugin extends Plugin {
     onProgress({ text: '翻译完成', percent: 100 });
     return out;
   }
+
+  async rerankDailyWithAi(candidates, view, limit = 16) {
+    const baseUrl = (this.settings.cloudAsrBaseUrl || DEFAULT_SETTINGS.cloudAsrBaseUrl).trim().replace(/\/+$/, '');
+    const apiKey = (this.settings.cloudAsrApiKey || DEFAULT_SETTINGS.cloudAsrApiKey).trim();
+    const model = (this.settings.translateModel || DEFAULT_SETTINGS.translateModel).trim();
+    const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    const pool = candidates.slice(0, 32);
+    const savedChannels = [...new Set((view.localNotes || []).map((n) => n.channel).filter(Boolean))].slice(0, 12);
+    const likedTitles = (view.itemsByTab?.get('liked') || []).map((x) => x.title).slice(0, 8);
+    const watchLaterTitles = (view.itemsByTab?.get('watchlater') || []).map((x) => x.title).slice(0, 8);
+    const blocked = (this.settings.dailyBlockedChannels || []).slice(-20);
+
+    const profileText = [
+      `关注主题：${this.settings.dailyTopics || DEFAULT_SETTINGS.dailyTopics}`,
+      savedChannels.length ? `已入库笔记频道：${savedChannels.join('、')}` : '',
+      likedTitles.length ? `近期点赞：${likedTitles.join('；')}` : '',
+      watchLaterTitles.length ? `稍后再看：${watchLaterTitles.join('；')}` : '',
+      blocked.length ? `已屏蔽频道：${blocked.join('、')}` : ''
+    ].filter(Boolean).join('\n');
+
+    const listText = pool.map((c, idx) =>
+      `${idx + 1}. [${c.videoId}] ${c.title} | 频道:${c.channel} | ${formatDuration(c.duration)} | 来源:${c.badge || ''}`
+    ).join('\n');
+
+    try {
+      const resp = await requestUrl({
+        url: endpoint,
+        method: 'POST',
+        throw: false,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          messages: [
+            {
+              role: 'system',
+              content: `你是用户的个人 YouTube 策展编辑。根据用户兴趣画像，从候选列表中精选最多 ${limit} 条最值得看的高干货长视频，按推荐顺序返回。严格只输出 JSON 数组，不要任何 Markdown 代码块或多余解释。每项格式：{"id":"videoId","reason":"15字以内中文推荐理由"}。`
+            },
+            {
+              role: 'user',
+              content: `用户画像：\n${profileText}\n\n候选视频：\n${listText}`
+            }
+          ]
+        })
+      });
+      if (resp.status < 200 || resp.status >= 300) return pool.slice(0, limit);
+      let raw = String(resp.json?.choices?.[0]?.message?.content || '').trim();
+      raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+      const s = raw.indexOf('[');
+      const e = raw.lastIndexOf(']');
+      if (s === -1 || e === -1) return pool.slice(0, limit);
+      const picked = JSON.parse(raw.slice(s, e + 1));
+      if (!Array.isArray(picked) || !picked.length) return pool.slice(0, limit);
+      const byId = new Map(pool.map((c) => [c.videoId, c]));
+      const out = [];
+      const used = new Set();
+      for (const p of picked) {
+        const id = String(p?.id || '').trim();
+        if (!id || used.has(id) || !byId.has(id)) continue;
+        used.add(id);
+        out.push({
+          ...byId.get(id),
+          recommendReason: String(p?.reason || '').trim().slice(0, 22)
+        });
+        if (out.length >= limit) break;
+      }
+      for (const c of pool) {
+        if (out.length >= limit) break;
+        if (!used.has(c.videoId)) out.push(c);
+      }
+      return out;
+    } catch (_) {
+      return pool.slice(0, limit);
+    }
+  }
 }
 
 class YouTubeBoardSettingTab extends PluginSettingTab {
@@ -1778,6 +1863,11 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
       .setName('每日推荐兴趣主题')
       .setDesc('多个主题用英文或中文逗号分隔，会与 YouTube 个性化首页推荐混排')
       .addTextArea((t) => t.setValue(this.plugin.settings.dailyTopics || DEFAULT_SETTINGS.dailyTopics).onChange(async (v) => { this.plugin.settings.dailyTopics = v.trim() || DEFAULT_SETTINGS.dailyTopics; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('每日推荐开启 AI 精排与推荐理由')
+      .setDesc('默认复用本机 Magpie 零成本文本组 group/dispatch-free-text，失败自动回退')
+      .addToggle((tg) => tg.setValue(Boolean(this.plugin.settings.dailyAiRerank)).onChange(async (v) => { this.plugin.settings.dailyAiRerank = v; await this.plugin.saveSettings(); }));
 
     new Setting(containerEl)
       .setName('AI 转写网关 Base URL（默认本机 Magpie）')
