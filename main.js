@@ -375,42 +375,50 @@ class YouTubeClient {
     const manual = info.subtitles || {};
     const auto = info.automatic_captions || {};
     const prefer = ['zh-Hans', 'zh-CN', 'zh-Hant', 'zh-TW', 'zh-HK', 'zh', 'en', 'en-US', 'en-GB'];
-    let picked = null;
-    let lang = '';
+    const candidates = [];
+    const seenUrls = new Set();
+    const pushCandidate = (pool, code, label) => {
+      const list = pool[code];
+      if (!Array.isArray(list)) return;
+      const json3 = list.find((f) => f && f.ext === 'json3' && f.url);
+      if (json3 && !seenUrls.has(json3.url)) {
+        seenUrls.add(json3.url);
+        candidates.push({ url: json3.url, lang: code, langDoc: label });
+      }
+    };
 
-    for (const pool of [manual, auto]) {
-      for (const code of prefer) {
-        const list = pool[code];
-        if (!Array.isArray(list)) continue;
-        const json3 = list.find((f) => f.ext === 'json3' && f.url);
-        if (json3) {
-          picked = json3;
-          lang = code;
-          break;
+    // 1. 优先人工字幕
+    for (const code of prefer) pushCandidate(manual, code, code);
+    for (const code of Object.keys(manual)) pushCandidate(manual, code, code);
+
+    // 2. 自动字幕优先原生 *-orig 轨（避免机器翻译轨触发 HTTP 429）
+    for (const code of Object.keys(auto)) {
+      if (code.endsWith('-orig')) pushCandidate(auto, code, `${code} (自动原声)`);
+    }
+    for (const code of prefer) pushCandidate(auto, code, `${code} (自动字幕)`);
+
+    for (const cand of candidates.slice(0, 6)) {
+      try {
+        const resp = await requestUrl({ url: cand.url, method: 'GET', headers: {}, throw: false });
+        if (resp.status < 200 || resp.status >= 300) continue;
+        const events = Array.isArray(resp.json?.events) ? resp.json.events : [];
+        const lines = [];
+        for (const ev of events) {
+          if (!Array.isArray(ev?.segs)) continue;
+          const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n+/g, ' ').trim();
+          if (!text) continue;
+          const from = Number(ev.tStartMs || 0) / 1000;
+          const dur = Number(ev.dDurationMs || 3000) / 1000;
+          lines.push({ from, to: from + dur, content: text });
         }
+        if (lines.length > 0) {
+          return { lang: cand.lang, langDoc: cand.langDoc, lines };
+        }
+      } catch (_) {
+        continue;
       }
-      if (picked) break;
     }
-
-    if (!picked?.url) return { lang: '', langDoc: '', lines: [] };
-    try {
-      const headers = {};
-      const resp = await requestUrl({ url: picked.url, method: 'GET', headers, throw: false });
-      if (resp.status < 200 || resp.status >= 300) return { lang: '', langDoc: '', lines: [] };
-      const events = Array.isArray(resp.json?.events) ? resp.json.events : [];
-      const lines = [];
-      for (const ev of events) {
-        if (!Array.isArray(ev?.segs)) continue;
-        const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n+/g, ' ').trim();
-        if (!text) continue;
-        const from = Number(ev.tStartMs || 0) / 1000;
-        const dur = Number(ev.dDurationMs || 3000) / 1000;
-        lines.push({ from, to: from + dur, content: text });
-      }
-      return { lang, langDoc: lang, lines };
-    } catch (_) {
-      return { lang: '', langDoc: '', lines: [] };
-    }
+    return { lang: '', langDoc: '', lines: [] };
   }
 }
 
