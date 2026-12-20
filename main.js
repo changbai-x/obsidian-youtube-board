@@ -97,10 +97,43 @@ class YouTubeClient {
     const req = window.require;
     return {
       execFile: req('child_process').execFile,
+      spawn: req('child_process').spawn,
       fs: req('fs'),
       os: req('os'),
       path: req('path')
     };
+  }
+
+  openLoginBrowser(preferredBrowser = '') {
+    const loginUrl = 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F';
+    try {
+      const { spawn } = this.getNodeMods();
+      const map = {
+        chrome: ['google-chrome', 'google-chrome-stable'],
+        chromium: ['chromium', 'chromium-browser'],
+        edge: ['microsoft-edge', 'microsoft-edge-stable'],
+        firefox: ['firefox']
+      };
+      const candidates = [];
+      const key = preferredBrowser || (this.plugin.settings.browser !== 'auto' && this.plugin.settings.browser !== 'file' ? this.plugin.settings.browser : '');
+      if (key && map[key]) candidates.push(...map[key]);
+      candidates.push('google-chrome', 'chromium', 'microsoft-edge', 'firefox', 'xdg-open');
+
+      for (const bin of candidates) {
+        try {
+          const child = spawn(bin, [loginUrl], { detached: true, stdio: 'ignore' });
+          child.on('error', () => undefined);
+          child.unref();
+          return { ok: true, launchedBy: bin, url: loginUrl };
+        } catch (_) {
+          continue;
+        }
+      }
+    } catch (_) {
+      // 回退到 window.open
+    }
+    window.open(loginUrl, '_blank');
+    return { ok: true, launchedBy: 'window.open', url: loginUrl };
   }
 
   getCookieArgs(browserOverride = '') {
@@ -378,6 +411,11 @@ class YouTubeBoardView extends ItemView {
     this.loading = false;
     this.statusText = '就绪';
     this.browserStatus = '未检测';
+    this.loginWaiting = false;
+    this.loginPollTimer = null;
+    this.loginPollDeadline = 0;
+    this.lastAutoOpenAt = 0;
+    this.lastMissingDeps = false;
   }
 
   getViewType() { return VIEW_TYPE_YT_BOARD; }
@@ -390,6 +428,43 @@ class YouTubeBoardView extends ItemView {
     this.scanLocalNotes();
     this.render();
     await this.detectAndLoad(this.activeTab);
+  }
+
+  async onClose() {
+    this.stopLoginPoll();
+  }
+
+  stopLoginPoll() {
+    if (this.loginPollTimer && typeof clearInterval === 'function') {
+      clearInterval(this.loginPollTimer);
+    }
+    this.loginPollTimer = null;
+    this.loginWaiting = false;
+  }
+
+  startLoginPoll() {
+    if (typeof setInterval !== 'function') return;
+    this.stopLoginPoll();
+    this.loginWaiting = true;
+    this.loginPollDeadline = Date.now() + 3 * 60 * 1000;
+    this.loginPollTimer = setInterval(async () => {
+      if (Date.now() > this.loginPollDeadline) {
+        this.stopLoginPoll();
+        this.statusText = '自动等待登录超时，可点击「打开浏览器登录」或「自动检测浏览器登录」重试';
+        this.render();
+        return;
+      }
+      if (this.loading) return;
+      const det = await this.plugin.yt.detectLoggedInBrowser();
+      if (det.ok) {
+        this.stopLoginPoll();
+        this.lastMissingDeps = false;
+        this.browserStatus = `已连接 ${det.browser}`;
+        this.statusText = det.message;
+        new Notice(`✅ ${det.message}，正在刷新视频列表...`);
+        await this.loadTab(this.activeTab, true);
+      }
+    }, 6000);
   }
 
   scanLocalNotes() {
@@ -412,7 +487,8 @@ class YouTubeBoardView extends ItemView {
     this.localById = byId;
   }
 
-  async detectAndLoad(tab) {
+  async detectAndLoad(tab, options = {}) {
+    const { autoOpenBrowser = true } = options;
     if (this.loading) return;
     this.loading = true;
     this.statusText = '正在自动识别浏览器 YouTube 登录态...';
@@ -420,17 +496,31 @@ class YouTubeBoardView extends ItemView {
     try {
       if (this.plugin.settings.browser === 'auto' && !this.plugin.yt.detectedBrowser) {
         const det = await this.plugin.yt.detectLoggedInBrowser();
-        this.browserStatus = det.ok ? `已连接 ${det.browser}` : '未检测到登录浏览器';
+        this.lastMissingDeps = Boolean(det.missingDeps);
+        this.browserStatus = det.ok ? `已连接 ${det.browser}` : (det.missingDeps ? '缺少解密依赖' : '未检测到登录浏览器');
         if (!det.ok) {
-          this.statusText = det.message;
+          if (!det.missingDeps && autoOpenBrowser && Date.now() - this.lastAutoOpenAt > 15000) {
+            this.lastAutoOpenAt = Date.now();
+            this.plugin.yt.openLoginBrowser();
+            this.startLoginPoll();
+            this.statusText = '未检测到登录态，已自动打开浏览器登录页，完成后将自动识别（每 6 秒检测一次）';
+            new Notice('未检测到 YouTube 登录态，已为你打开浏览器登录页，登录后将自动识别', 6000);
+          } else {
+            this.statusText = det.message;
+          }
           this.loading = false;
           this.render();
           return;
         }
+        this.stopLoginPoll();
       } else if (this.plugin.settings.browser !== 'auto') {
         this.browserStatus = `使用 ${this.plugin.settings.browser}`;
+        this.lastMissingDeps = false;
+        this.stopLoginPoll();
       } else {
         this.browserStatus = `已连接 ${this.plugin.yt.detectedBrowser}`;
+        this.lastMissingDeps = false;
+        this.stopLoginPoll();
       }
       await this.loadTab(tab, false, true);
     } finally {
@@ -488,7 +578,8 @@ class YouTubeBoardView extends ItemView {
     const detectBtn = headerActions.createEl('button', { text: '自动检测浏览器登录' });
     detectBtn.addEventListener('click', () => {
       this.plugin.yt.detectedBrowser = '';
-      void this.detectAndLoad(this.activeTab);
+      this.lastAutoOpenAt = 0;
+      void this.detectAndLoad(this.activeTab, { autoOpenBrowser: true });
     });
     const refreshBtn = headerActions.createEl('button', { text: this.loading ? '刷新中...' : '刷新' });
     refreshBtn.disabled = this.loading;
@@ -574,11 +665,32 @@ class YouTubeBoardView extends ItemView {
 
     if (items.length === 0) {
       const empty = scrollEl.createDiv({ cls: 'yt-empty' });
-      empty.createEl('p', {
-        text: this.loading
-          ? '正在拉取 YouTube 视频...'
-          : '暂无数据。请先在 Chrome / Chromium / Edge 中登录 YouTube，然后点击上方「自动检测浏览器登录」。'
-      });
+      if (this.loading) {
+        empty.createEl('p', { text: '正在拉取 YouTube 视频...' });
+      } else if (this.lastMissingDeps) {
+        empty.createEl('p', { text: this.statusText || '缺少浏览器 Cookie 解密依赖（python3-secretstorage）。' });
+      } else {
+        empty.createEl('p', {
+          text: this.loginWaiting
+            ? '已在浏览器中打开 YouTube 登录页。完成登录后会自动检测并刷新，也可点击下方按钮立即重试。'
+            : '暂无数据。点击下方按钮打开浏览器登录 YouTube，完成后将自动识别。'
+        });
+        const btnRow = empty.createDiv({ cls: 'yt-toolbar' });
+        btnRow.style.justifyContent = 'center';
+        const loginBtn = btnRow.createEl('button', { cls: 'mod-cta', text: '打开浏览器登录' });
+        loginBtn.addEventListener('click', () => {
+          this.lastAutoOpenAt = Date.now();
+          this.plugin.yt.openLoginBrowser();
+          this.startLoginPoll();
+          this.statusText = '已打开浏览器登录页，完成后将自动识别（每 6 秒检测一次）';
+          this.render();
+        });
+        const recheckBtn = btnRow.createEl('button', { text: '我已登录，重新检测' });
+        recheckBtn.addEventListener('click', () => {
+          this.plugin.yt.detectedBrowser = '';
+          void this.detectAndLoad(this.activeTab, { autoOpenBrowser: false });
+        });
+      }
       return;
     }
 
