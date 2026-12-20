@@ -356,7 +356,7 @@ class YouTubeClient {
       throw new Error('未能获取视频详情，请确认 yt-dlp 版本与网络代理状态');
     }
 
-    const subtitles = await this.extractSubtitlesFromInfo(data);
+    const { tracks, picked } = await this.extractSubtitlesFromInfo(data);
     return {
       videoId,
       title: String(data.title || fallbackItem?.title || videoId),
@@ -366,59 +366,69 @@ class YouTubeClient {
       cover: String(data.thumbnail || fallbackItem?.cover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
       streamUrl: String(data.url || ''),
       url,
-      subtitles
+      subtitles: picked,
+      subtitleTracks: tracks
     };
   }
 
+  async fetchSubtitleTrack(cand) {
+    if (!cand?.url) return { ok: false, status: 0, lines: [] };
+    const resp = await requestUrl({ url: cand.url, method: 'GET', headers: {}, throw: false });
+    if (resp.status < 200 || resp.status >= 300) {
+      return { ok: false, status: resp.status, lines: [] };
+    }
+    const events = Array.isArray(resp.json?.events) ? resp.json.events : [];
+    const lines = [];
+    for (const ev of events) {
+      if (!Array.isArray(ev?.segs)) continue;
+      const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n+/g, ' ').trim();
+      if (!text) continue;
+      const from = Number(ev.tStartMs || 0) / 1000;
+      const dur = Number(ev.dDurationMs || 3000) / 1000;
+      lines.push({ from, to: from + dur, content: text });
+    }
+    return { ok: lines.length > 0, status: resp.status, lines };
+  }
+
   async extractSubtitlesFromInfo(info) {
-    if (!info || typeof info !== 'object') return { lang: '', langDoc: '', lines: [] };
+    const empty = { tracks: [], picked: { lang: '', langDoc: '', lines: [] } };
+    if (!info || typeof info !== 'object') return empty;
     const manual = info.subtitles || {};
     const auto = info.automatic_captions || {};
     const prefer = ['zh-Hans', 'zh-CN', 'zh-Hant', 'zh-TW', 'zh-HK', 'zh', 'en', 'en-US', 'en-GB'];
-    const candidates = [];
+    const tracks = [];
     const seenUrls = new Set();
-    const pushCandidate = (pool, code, label) => {
+    const pushCandidate = (pool, code, label, kind) => {
       const list = pool[code];
       if (!Array.isArray(list)) return;
       const json3 = list.find((f) => f && f.ext === 'json3' && f.url);
       if (json3 && !seenUrls.has(json3.url)) {
         seenUrls.add(json3.url);
-        candidates.push({ url: json3.url, lang: code, langDoc: label });
+        tracks.push({ url: json3.url, lang: code, langDoc: label, kind });
       }
     };
 
     // 1. 优先人工字幕
-    for (const code of prefer) pushCandidate(manual, code, code);
-    for (const code of Object.keys(manual)) pushCandidate(manual, code, code);
+    for (const code of prefer) pushCandidate(manual, code, `${code} (人工)`, 'manual');
+    for (const code of Object.keys(manual)) pushCandidate(manual, code, `${code} (人工)`, 'manual');
 
     // 2. 自动字幕优先原生 *-orig 轨（避免机器翻译轨触发 HTTP 429）
     for (const code of Object.keys(auto)) {
-      if (code.endsWith('-orig')) pushCandidate(auto, code, `${code} (自动原声)`);
+      if (code.endsWith('-orig')) pushCandidate(auto, code, `${code} (自动原声)`, 'auto-orig');
     }
-    for (const code of prefer) pushCandidate(auto, code, `${code} (自动字幕)`);
+    for (const code of prefer) pushCandidate(auto, code, `${code} (自动翻译)`, 'auto-trans');
 
-    for (const cand of candidates.slice(0, 6)) {
+    for (const cand of tracks.slice(0, 6)) {
       try {
-        const resp = await requestUrl({ url: cand.url, method: 'GET', headers: {}, throw: false });
-        if (resp.status < 200 || resp.status >= 300) continue;
-        const events = Array.isArray(resp.json?.events) ? resp.json.events : [];
-        const lines = [];
-        for (const ev of events) {
-          if (!Array.isArray(ev?.segs)) continue;
-          const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n+/g, ' ').trim();
-          if (!text) continue;
-          const from = Number(ev.tStartMs || 0) / 1000;
-          const dur = Number(ev.dDurationMs || 3000) / 1000;
-          lines.push({ from, to: from + dur, content: text });
-        }
-        if (lines.length > 0) {
-          return { lang: cand.lang, langDoc: cand.langDoc, lines };
+        const res = await this.fetchSubtitleTrack(cand);
+        if (res.ok) {
+          return { tracks, picked: { lang: cand.lang, langDoc: cand.langDoc, lines: res.lines } };
         }
       } catch (_) {
         continue;
       }
     }
-    return { lang: '', langDoc: '', lines: [] };
+    return { tracks, picked: { lang: '', langDoc: '', lines: [] } };
   }
 }
 
@@ -943,6 +953,50 @@ class YouTubePlayerView extends ItemView {
     });
 
     const subActions = subHeader.createDiv({ cls: 'yt-sub-actions' });
+    const tracks = Array.isArray(this.detail.subtitleTracks) ? this.detail.subtitleTracks : [];
+    if (tracks.length > 0) {
+      const dd = subActions.createDiv({ cls: 'yt-dropdown' });
+      const trigger = dd.createEl('button', {
+        cls: 'yt-dropdown-trigger',
+        text: `语言：${this.subtitleRes.langDoc || this.subtitleRes.lang || '选择字幕'} ▾`
+      });
+      const menu = dd.createDiv({ cls: 'yt-dropdown-menu' });
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dd.toggleClass('is-open', !dd.hasClass('is-open'));
+      });
+      const closeMenu = () => dd.removeClass('is-open');
+      this.contentEl.addEventListener('click', closeMenu, { once: false });
+      for (const tr of tracks) {
+        const item = menu.createEl('button', { cls: 'yt-dropdown-item', text: tr.langDoc || tr.lang });
+        if (tr.lang === this.subtitleRes.lang && !this.subtitleRes.isBilingual) item.addClass('is-active');
+        item.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          closeMenu();
+          const notice = new Notice(`正在切换字幕：${tr.langDoc}...`, 0);
+          try {
+            const res = await this.plugin.yt.fetchSubtitleTrack(tr);
+            notice.hide();
+            if (!res.ok) {
+              new Notice(
+                res.status === 429
+                  ? `YouTube 对 ${tr.lang} 自动翻译字幕限流 (HTTP 429)，可点击「译为中文」走 AI 免费翻译`
+                  : `加载字幕失败 (HTTP ${res.status})`,
+                6000
+              );
+              return;
+            }
+            this.subtitleRes = { lang: tr.lang, langDoc: tr.langDoc, lines: res.lines };
+            this.activeSubIdx = -1;
+            this.renderVertical();
+            new Notice(`✅ 已切换为 ${tr.langDoc}（${res.lines.length} 条）`);
+          } catch (err) {
+            notice.hide();
+            new Notice(`切换字幕失败：${err.message}`, 5000);
+          }
+        });
+      }
+    }
     const speedGroup = subActions.createDiv({ cls: 'yt-speed-group' });
     const currentRate = Number(this.plugin.settings.playbackRate || 1);
     const speedBtns = [];

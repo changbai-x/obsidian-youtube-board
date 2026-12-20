@@ -537,3 +537,62 @@
   gap: 6px;
   justify-content: flex-end;
 }
+
+/* 自定义紧凑字幕语言下拉菜单（兼容 Linux Electron） */
+.yt-dropdown {
+  position: relative;
+  display: inline-block;
+}
+
+.yt-dropdown-trigger {
+  font-size: 0.78em;
+  padding: 2px 8px;
+  height: auto;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.yt-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  min-width: 190px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.yt-dropdown.is-open .yt-dropdown-menu {
+  display: flex;
+}
+
+.yt-dropdown-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 0.8em;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.yt-dropdown-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.yt-dropdown-item.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}
