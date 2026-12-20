@@ -1,0 +1,1265 @@
+const {
+  ItemView,
+  Modal,
+  Notice,
+  Platform,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  TFile,
+  TFolder,
+  normalizePath,
+  requestUrl
+} = require('obsidian');
+
+const VIEW_TYPE_YT_BOARD = 'youtube-board-view';
+const VIEW_TYPE_YT_PLAYER = 'youtube-player-view';
+
+const DEFAULT_SETTINGS = {
+  ytDlpPath: 'yt-dlp',
+  proxy: 'http://127.0.0.1:7897',
+  browser: 'auto', // auto | chrome | chromium | edge | firefox | file
+  cookiesFilePath: '',
+  saveFolder: '20 认知线/04 摄取源/08 YouTube视频',
+  groupByChannel: true,
+  defaultTab: 'watchlater',
+  pageSize: 24,
+  playbackRate: 1,
+  transcribeMode: 'cloud',
+  cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
+  cloudAsrApiKey: 'magpie-local',
+  cloudAsrModel: 'minimax-code/MiniMax-Transcribe',
+  whisperBinPath: '/home/changbai/.local/share/whisper-cpp/whisper-cli',
+  whisperModelPath: '/home/changbai/.local/share/whisper-cpp/ggml-base-q5_1.bin',
+  whisperLanguage: 'auto'
+};
+
+function sanitizeFileName(name) {
+  return String(name || 'untitled-video')
+    .replace(/[\\/:*?"<>|#^\[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64) || 'untitled-video';
+}
+
+function formatDuration(seconds) {
+  const s = Number(seconds || 0);
+  if (!Number.isFinite(s) || s <= 0) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60);
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}
+
+function formatDateYMD(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function parseSavedThoughts(mdText) {
+  const map = new Map();
+  if (!mdText) return map;
+  const regex = /\*\*(\d+:\d{2}(?::\d{2})?)\*\*\s*·[^\n]*\n\n>\s*💭\s*我的想法：([^\n]*(?:\n>\s*[^\n]*)*)/g;
+  let match;
+  while ((match = regex.exec(mdText)) !== null) {
+    const t = match[2].replace(/\n>\s?/g, '\n').trim();
+    if (t) map.set(match[1], t);
+  }
+  return map;
+}
+
+function parseSavedTranscript(mdText) {
+  if (!mdText) return { lang: '', lines: [] };
+  const langMatch = mdText.match(/^subtitle_lang:\s*"?([^"\n]+)"?/m);
+  const lang = langMatch ? langMatch[1].trim() : '';
+  const idx = mdText.indexOf('## Transcript');
+  if (idx === -1) return { lang, lines: [] };
+  const body = mdText.slice(idx);
+  const lines = [];
+  const lineRegex = /^\*\*(\d+:\d{2}(?::\d{2})?)\*\*\s*·\s*(.+)$/gm;
+  let m;
+  while ((m = lineRegex.exec(body)) !== null) {
+    const parts = m[1].split(':').map(Number);
+    const sec = parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
+    lines.push({ from: sec, to: sec + 3, content: m[2].trim() });
+  }
+  return { lang, lines };
+}
+
+class YouTubeClient {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.detectedBrowser = '';
+  }
+
+  getNodeMods() {
+    const req = window.require;
+    return {
+      execFile: req('child_process').execFile,
+      fs: req('fs'),
+      os: req('os'),
+      path: req('path')
+    };
+  }
+
+  getCookieArgs(browserOverride = '') {
+    const s = this.plugin.settings;
+    const browser = browserOverride || (s.browser === 'auto' ? this.detectedBrowser : s.browser);
+    if (browser === 'file' && s.cookiesFilePath?.trim()) {
+      return ['--cookies', s.cookiesFilePath.trim()];
+    }
+    if (browser && browser !== 'auto' && browser !== 'file') {
+      return ['--cookies-from-browser', browser];
+    }
+    return [];
+  }
+
+  getBaseArgs(browserOverride = '') {
+    const s = this.plugin.settings;
+    const args = ['--no-warnings', '--ignore-errors'];
+    if (s.proxy && s.proxy.trim()) {
+      args.push('--proxy', s.proxy.trim());
+    }
+    args.push(...this.getCookieArgs(browserOverride));
+    return args;
+  }
+
+  execYtDlp(args, timeoutMs = 45000) {
+    const { execFile } = this.getNodeMods();
+    const bin = (this.plugin.settings.ytDlpPath || 'yt-dlp').trim() || 'yt-dlp';
+    return new Promise((resolve, reject) => {
+      execFile(bin, args, { timeout: timeoutMs, maxBuffer: 30 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err && !stdout) {
+          const detail = (stderr || err.message || '').trim().slice(-400);
+          reject(new Error(detail || 'yt-dlp 执行失败'));
+          return;
+        }
+        resolve({ stdout: stdout || '', stderr: stderr || '' });
+      });
+    });
+  }
+
+  async detectLoggedInBrowser() {
+    const { fs, os, path } = this.getNodeMods();
+    const candidates = [
+      { id: 'chrome', dir: path.join(os.homedir(), '.config/google-chrome') },
+      { id: 'chromium', dir: path.join(os.homedir(), '.config/chromium') },
+      { id: 'edge', dir: path.join(os.homedir(), '.config/microsoft-edge') },
+      { id: 'firefox', dir: path.join(os.homedir(), '.mozilla/firefox') }
+    ].filter((c) => fs.existsSync(c.dir));
+
+    const results = [];
+    for (const c of candidates) {
+      try {
+        const res = await this.execYtDlp(
+          [
+            ...this.getBaseArgs(c.id),
+            '--flat-playlist',
+            '--playlist-end', '1',
+            '--dump-single-json',
+            'https://www.youtube.com/playlist?list=WL'
+          ],
+          20000
+        );
+        const text = res.stdout.trim();
+        if (text && text.startsWith('{')) {
+          const json = JSON.parse(text);
+          if (Array.isArray(json.entries) || json.id === 'WL') {
+            this.detectedBrowser = c.id;
+            return { ok: true, browser: c.id, message: `已自动识别 ${c.id} 登录态` };
+          }
+        }
+        results.push(`${c.id}: 未登录`);
+      } catch (e) {
+        results.push(`${c.id}: ${String(e.message || e).slice(0, 80)}`);
+      }
+    }
+    this.detectedBrowser = '';
+    return {
+      ok: false,
+      browser: '',
+      message: results.length ? `未检测到已登录 YouTube 的浏览器（${results.join('；')}）` : '未找到可用浏览器配置目录'
+    };
+  }
+
+  async fetchPlaylist(tabId, limit = 24) {
+    const map = {
+      watchlater: 'https://www.youtube.com/playlist?list=WL',
+      history: 'https://www.youtube.com/feed/history',
+      liked: 'https://www.youtube.com/playlist?list=LL',
+      subscriptions: 'https://www.youtube.com/feed/subscriptions'
+    };
+    const url = map[tabId] || tabId;
+    if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
+      await this.detectLoggedInBrowser();
+    }
+    const res = await this.execYtDlp(
+      [
+        ...this.getBaseArgs(),
+        '--flat-playlist',
+        '--playlist-end', String(limit),
+        '--dump-single-json',
+        url
+      ],
+      45000
+    );
+    const raw = res.stdout.trim();
+    if (!raw) return [];
+    const data = JSON.parse(raw);
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    return entries
+      .filter((e) => e && e.id && e.title && !String(e.title).startsWith('['))
+      .map((e) => ({
+        videoId: String(e.id),
+        title: String(e.title),
+        channel: String(e.channel || e.uploader || 'YouTube 频道'),
+        duration: Number(e.duration || 0),
+        cover:
+          (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
+          `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+        url: `https://www.youtube.com/watch?v=${e.id}`
+      }));
+  }
+
+  async fetchVideoDetailAndStream(videoId) {
+    if (this.plugin.settings.browser === 'auto' && !this.detectedBrowser) {
+      await this.detectLoggedInBrowser();
+    }
+    const url = `https://www.youtube.com/watch?v=${videoId}`;
+    const res = await this.execYtDlp(
+      [
+        ...this.getBaseArgs(),
+        '-f', 'best[ext=mp4][height<=720]/best[ext=mp4]/best',
+        '--dump-single-json',
+        url
+      ],
+      45000
+    );
+    const data = JSON.parse(res.stdout.trim());
+    const subtitles = await this.extractSubtitlesFromInfo(data);
+    return {
+      videoId,
+      title: String(data.title || videoId),
+      channel: String(data.channel || data.uploader || 'YouTube 频道'),
+      desc: String(data.description || ''),
+      duration: Number(data.duration || 0),
+      cover: String(data.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
+      streamUrl: String(data.url || ''),
+      url,
+      subtitles
+    };
+  }
+
+  async extractSubtitlesFromInfo(info) {
+    const manual = info.subtitles || {};
+    const auto = info.automatic_captions || {};
+    const prefer = ['zh-Hans', 'zh-CN', 'zh', 'en', 'en-US', 'en-GB'];
+    let picked = null;
+    let lang = '';
+
+    for (const pool of [manual, auto]) {
+      for (const code of prefer) {
+        const list = pool[code];
+        if (!Array.isArray(list)) continue;
+        const json3 = list.find((f) => f.ext === 'json3' && f.url);
+        if (json3) {
+          picked = json3;
+          lang = code;
+          break;
+        }
+      }
+      if (picked) break;
+    }
+
+    if (!picked?.url) return { lang: '', langDoc: '', lines: [] };
+    try {
+      const headers = {};
+      const resp = await requestUrl({ url: picked.url, method: 'GET', headers, throw: false });
+      if (resp.status < 200 || resp.status >= 300) return { lang: '', langDoc: '', lines: [] };
+      const events = Array.isArray(resp.json?.events) ? resp.json.events : [];
+      const lines = [];
+      for (const ev of events) {
+        if (!Array.isArray(ev?.segs)) continue;
+        const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n+/g, ' ').trim();
+        if (!text) continue;
+        const from = Number(ev.tStartMs || 0) / 1000;
+        const dur = Number(ev.dDurationMs || 3000) / 1000;
+        lines.push({ from, to: from + dur, content: text });
+      }
+      return { lang, langDoc: lang, lines };
+    } catch (_) {
+      return { lang: '', langDoc: '', lines: [] };
+    }
+  }
+}
+
+class YouTubeTranscribeChoiceModal extends Modal {
+  constructor(app, plugin, onPick) {
+    super(app);
+    this.plugin = plugin;
+    this.onPick = onPick;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl('h3', { text: '选择字幕重新生成方式' });
+    let lang = this.plugin.settings.whisperLanguage || 'auto';
+
+    new Setting(contentEl)
+      .setName('识别语言')
+      .addDropdown((dd) =>
+        dd
+          .addOption('auto', '自动检测 (auto)')
+          .addOption('zh', '中文 (zh)')
+          .addOption('en', '英语 (en)')
+          .setValue(lang)
+          .onChange((val) => { lang = val; })
+      );
+
+    const s = this.plugin.settings;
+    new Setting(contentEl)
+      .setName('☁️ 云端 AI 转写 API（推荐 · 默认本机 Magpie）')
+      .setDesc(`模型：${s.cloudAsrModel || 'minimax-code/MiniMax-Transcribe'}（3 分钟切片 2 路并行）`)
+      .addButton((btn) =>
+        btn.setButtonText('使用 AI 生成').setCta().onClick(() => {
+          this.close();
+          this.onPick('cloud', lang);
+        })
+      );
+
+    new Setting(contentEl)
+      .setName('💻 本地 whisper.cpp')
+      .setDesc('纯离线运行（约 59 MB）')
+      .addButton((btn) =>
+        btn.setButtonText('使用本地生成').onClick(() => {
+          this.close();
+          this.onPick('local', lang);
+        })
+      );
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class YouTubeBoardView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.activeTab = plugin.settings.defaultTab || 'watchlater';
+    this.searchQuery = '';
+    this.itemsByTab = new Map();
+    this.localNotes = [];
+    this.localById = new Map();
+    this.loading = false;
+    this.statusText = '就绪';
+    this.browserStatus = '未检测';
+  }
+
+  getViewType() { return VIEW_TYPE_YT_BOARD; }
+  getDisplayText() { return 'YouTube Board'; }
+  getIcon() { return 'youtube'; }
+
+  async onOpen() {
+    this.contentEl.empty();
+    this.contentEl.addClass('yt-board-container');
+    this.scanLocalNotes();
+    this.render();
+    await this.detectAndLoad(this.activeTab);
+  }
+
+  scanLocalNotes() {
+    const prefix = normalizePath(this.plugin.settings.saveFolder || DEFAULT_SETTINGS.saveFolder);
+    const files = this.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(prefix + '/'));
+    const byId = new Map();
+    const list = [];
+    for (const file of files) {
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
+      let vid = typeof fm.videoId === 'string' ? fm.videoId.trim() : '';
+      if (!vid && typeof fm.source === 'string') {
+        const m = fm.source.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+        if (m) vid = m[1];
+      }
+      list.push({ path: file.path, name: file.basename, channel: fm.channel || file.parent?.name || '', videoId: vid, mtime: file.stat?.mtime || 0 });
+      if (vid) byId.set(vid, file.path);
+    }
+    list.sort((a, b) => b.mtime - a.mtime);
+    this.localNotes = list;
+    this.localById = byId;
+  }
+
+  async detectAndLoad(tab) {
+    if (this.loading) return;
+    this.loading = true;
+    this.statusText = '正在自动识别浏览器 YouTube 登录态...';
+    this.render();
+    try {
+      if (this.plugin.settings.browser === 'auto' && !this.plugin.yt.detectedBrowser) {
+        const det = await this.plugin.yt.detectLoggedInBrowser();
+        this.browserStatus = det.ok ? `已连接 ${det.browser}` : '未检测到登录浏览器';
+        if (!det.ok) {
+          this.statusText = det.message;
+          this.loading = false;
+          this.render();
+          return;
+        }
+      } else if (this.plugin.settings.browser !== 'auto') {
+        this.browserStatus = `使用 ${this.plugin.settings.browser}`;
+      } else {
+        this.browserStatus = `已连接 ${this.plugin.yt.detectedBrowser}`;
+      }
+      await this.loadTab(tab, false, true);
+    } finally {
+      this.loading = false;
+      this.render();
+    }
+  }
+
+  async loadTab(tab, force = false, internal = false) {
+    if (tab === 'stats') {
+      this.scanLocalNotes();
+      this.statusText = `本地 YouTube 笔记 ${this.localNotes.length} 篇`;
+      this.render();
+      return;
+    }
+    if (!force && this.itemsByTab.has(tab)) {
+      this.statusText = `已加载 ${this.itemsByTab.get(tab).length} 条视频`;
+      this.render();
+      return;
+    }
+    if (!internal) {
+      this.loading = true;
+      this.statusText = '正在通过 yt-dlp 拉取视频列表...';
+      this.render();
+    }
+    try {
+      const items = await this.plugin.yt.fetchPlaylist(tab, this.plugin.settings.pageSize || 24);
+      this.itemsByTab.set(tab, items);
+      this.statusText = `已加载 ${items.length} 条视频`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusText = `拉取失败：${msg}`;
+      new Notice(`YouTube 看板拉取失败：${msg}`, 6000);
+    } finally {
+      if (!internal) {
+        this.loading = false;
+        this.render();
+      }
+    }
+  }
+
+  render() {
+    const root = this.contentEl;
+    root.empty();
+
+    const header = root.createDiv({ cls: 'yt-board-header' });
+    const titleGroup = header.createDiv({ cls: 'yt-board-title-group' });
+    titleGroup.createEl('h3', { cls: 'yt-board-title', text: 'YouTube Board' });
+    const badge = titleGroup.createSpan({ cls: 'yt-badge', text: this.browserStatus });
+    if (this.browserStatus.startsWith('已连接') || this.browserStatus.startsWith('使用')) {
+      badge.addClass('is-ok');
+    }
+
+    const headerActions = header.createDiv({ cls: 'yt-toolbar' });
+    const detectBtn = headerActions.createEl('button', { text: '自动检测浏览器登录' });
+    detectBtn.addEventListener('click', () => {
+      this.plugin.yt.detectedBrowser = '';
+      void this.detectAndLoad(this.activeTab);
+    });
+    const refreshBtn = headerActions.createEl('button', { text: this.loading ? '刷新中...' : '刷新' });
+    refreshBtn.disabled = this.loading;
+    refreshBtn.addEventListener('click', () => void this.loadTab(this.activeTab, true));
+    const settingsBtn = headerActions.createEl('button', { text: '设置' });
+    settingsBtn.addEventListener('click', () => {
+      this.app.setting?.open();
+      this.app.setting?.openTabById?.(this.plugin.manifest.id);
+    });
+
+    const tabs = root.createDiv({ cls: 'yt-board-tabs' });
+    const tabDefs = [
+      ['watchlater', '稍后再看'],
+      ['history', '历史记录'],
+      ['liked', '已赞视频'],
+      ['subscriptions', '订阅动态'],
+      ['stats', `统计与本地 (${this.localNotes.length})`]
+    ];
+    for (const [id, label] of tabDefs) {
+      const btn = tabs.createEl('button', { cls: 'yt-tab-btn', text: label });
+      if (this.activeTab === id) btn.addClass('is-active');
+      btn.addEventListener('click', () => {
+        this.activeTab = id;
+        void this.loadTab(id, false);
+      });
+    }
+
+    let scrollEl;
+    if (this.activeTab !== 'stats') {
+      const toolbar = root.createDiv({ cls: 'yt-toolbar' });
+      const search = toolbar.createEl('input', {
+        cls: 'yt-search-input',
+        type: 'search',
+        attr: { placeholder: '搜索标题或频道...' }
+      });
+      search.value = this.searchQuery;
+      search.addEventListener('input', () => {
+        this.searchQuery = search.value;
+        this.renderScrollBody(scrollEl);
+      });
+    }
+
+    scrollEl = root.createDiv({ cls: 'yt-scroll' });
+    this.renderScrollBody(scrollEl);
+    root.createDiv({ cls: 'yt-status-bar', text: this.statusText });
+  }
+
+  renderScrollBody(scrollEl) {
+    scrollEl.empty();
+    if (this.activeTab === 'stats') {
+      const summary = scrollEl.createDiv({ cls: 'yt-stats-summary' });
+      for (const [label, value] of [
+        ['本地视频笔记', this.localNotes.length],
+        ['稍后再看', (this.itemsByTab.get('watchlater') || []).length],
+        ['历史记录', (this.itemsByTab.get('history') || []).length],
+        ['订阅动态', (this.itemsByTab.get('subscriptions') || []).length]
+      ]) {
+        const c = summary.createDiv({ cls: 'yt-stat-card' });
+        c.createDiv({ cls: 'yt-stat-value', text: String(value) });
+        c.createDiv({ cls: 'yt-stat-label', text: label });
+      }
+      const sec = scrollEl.createDiv({ cls: 'yt-stats-section' });
+      sec.createEl('h4', { text: `本地视频笔记（${this.plugin.settings.saveFolder} · ${this.localNotes.length} 篇）` });
+      if (this.localNotes.length === 0) {
+        sec.createDiv({ cls: 'yt-empty', text: '暂无本地 YouTube 笔记，点击视频卡片上的「存为笔记」即可生成。' });
+      } else {
+        const list = sec.createDiv({ cls: 'yt-local-list' });
+        for (const n of this.localNotes.slice(0, 40)) {
+          const row = list.createDiv({ cls: 'yt-local-item' });
+          const link = row.createSpan({ cls: 'yt-local-link', text: n.name });
+          link.addEventListener('click', () => void this.app.workspace.openLinkText(n.path, '', true));
+          row.createSpan({ text: [n.channel, n.videoId].filter(Boolean).join(' · '), attr: { style: 'color:var(--text-muted);font-size:0.8em;' } });
+        }
+      }
+      return;
+    }
+
+    const raw = this.itemsByTab.get(this.activeTab) || [];
+    const q = this.searchQuery.trim().toLowerCase();
+    const items = q
+      ? raw.filter((i) => i.title.toLowerCase().includes(q) || i.channel.toLowerCase().includes(q))
+      : raw;
+
+    if (items.length === 0) {
+      const empty = scrollEl.createDiv({ cls: 'yt-empty' });
+      empty.createEl('p', {
+        text: this.loading
+          ? '正在拉取 YouTube 视频...'
+          : '暂无数据。请先在 Chrome / Chromium / Edge 中登录 YouTube，然后点击上方「自动检测浏览器登录」。'
+      });
+      return;
+    }
+
+    const grid = scrollEl.createDiv({ cls: 'yt-grid' });
+    for (const item of items) {
+      const card = grid.createDiv({ cls: 'yt-card' });
+      const coverWrap = card.createDiv({ cls: 'yt-cover-wrap' });
+      const img = coverWrap.createEl('img', {
+        cls: 'yt-cover-img',
+        attr: { src: item.cover, alt: item.title, loading: 'lazy', referrerpolicy: 'no-referrer' }
+      });
+      img.addEventListener('error', () => { img.style.display = 'none'; });
+
+      const savedPath = this.localById.get(item.videoId);
+      if (savedPath) coverWrap.createSpan({ cls: 'yt-badge-saved', text: '已入库' });
+      const dur = formatDuration(item.duration);
+      if (dur) coverWrap.createSpan({ cls: 'yt-badge-duration', text: dur });
+
+      const body = card.createDiv({ cls: 'yt-card-body' });
+      body.createDiv({ cls: 'yt-card-title', text: item.title, attr: { title: item.title } });
+      const meta = body.createDiv({ cls: 'yt-card-meta' });
+      meta.createSpan({ cls: 'yt-card-channel', text: item.channel });
+
+      const actions = body.createDiv({ cls: 'yt-card-actions' });
+      const openBtn = actions.createEl('button', { text: '打开视频' });
+      openBtn.addEventListener('click', () => void this.plugin.openPlayer(item));
+      const noteBtn = actions.createEl('button', { cls: savedPath ? '' : 'mod-cta', text: savedPath ? '打开笔记' : '存为笔记' });
+      noteBtn.addEventListener('click', async () => {
+        if (savedPath) await this.app.workspace.openLinkText(savedPath, '', true);
+        else {
+          await this.plugin.createNoteFromVideo(item);
+          this.scanLocalNotes();
+          this.render();
+        }
+      });
+    }
+  }
+}
+
+class YouTubePlayerView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.videoItem = null;
+    this.detail = null;
+    this.subtitleRes = { lang: '', langDoc: '', lines: [] };
+    this.thoughtsByTime = new Map();
+    this.activeSubIdx = -1;
+    this.autoFollow = true;
+    this.userScrollPauseUntil = 0;
+    this.editingIdx = -1;
+    this.pausedByEditor = false;
+    this.loadToken = 0;
+    this.videoEl = null;
+    this.subListEl = null;
+    this.subRowEls = [];
+    this.transcribePanelEl = null;
+    this.transcribeState = null;
+    this.transcribeTimer = null;
+    this.isTranscribing = false;
+  }
+
+  getViewType() { return VIEW_TYPE_YT_PLAYER; }
+  getDisplayText() { return this.detail?.title || this.videoItem?.title || 'YouTube Player'; }
+  getIcon() { return 'play-circle'; }
+  getState() { return { videoItem: this.videoItem }; }
+
+  async setState(state, result) {
+    if (state?.videoItem) this.videoItem = state.videoItem;
+    await super.setState(state, result);
+    await this.loadAndRender();
+  }
+
+  async onOpen() {
+    this.contentEl.empty();
+    this.contentEl.addClass('yt-player-container');
+    if (this.videoItem?.videoId) await this.loadAndRender();
+  }
+
+  async onClose() {
+    this.stopTranscribeTimer();
+    if (this.videoEl) {
+      this.videoEl.pause();
+      this.videoEl.removeAttribute('src');
+      this.videoEl.load();
+    }
+  }
+
+  async loadAndRender() {
+    const token = ++this.loadToken;
+    const root = this.contentEl;
+    root.empty();
+    if (!this.videoItem?.videoId) {
+      root.createDiv({ cls: 'yt-empty', text: '请从 YouTube Board 打开视频。' });
+      return;
+    }
+    const tip = root.createDiv({ cls: 'yt-empty', text: '正在加载视频流与字幕...' });
+    tip.style.margin = '20px';
+
+    try {
+      const detail = await this.plugin.yt.fetchVideoDetailAndStream(this.videoItem.videoId);
+      if (token !== this.loadToken) return;
+      this.detail = detail;
+      const localState = await this.plugin.loadExistingNoteState(detail);
+      if (token !== this.loadToken) return;
+
+      const useLocal =
+        localState.transcript.lines.length > 0 &&
+        (localState.transcript.lang === 'cloud-whisper' || localState.transcript.lang === 'local-whisper');
+      this.subtitleRes = useLocal
+        ? { lang: localState.transcript.lang, langDoc: '本地已存 · AI 重生成', lines: localState.transcript.lines }
+        : detail.subtitles;
+      this.thoughtsByTime = localState.thoughts;
+      this.renderVertical();
+    } catch (err) {
+      if (token !== this.loadToken) return;
+      root.empty();
+      const box = root.createDiv({ cls: 'yt-empty' });
+      box.style.margin = '20px';
+      box.createEl('p', { text: `加载失败：${err.message}` });
+      const openExt = box.createEl('button', { text: '在浏览器打开' });
+      openExt.addEventListener('click', () => window.open(`https://www.youtube.com/watch?v=${this.videoItem.videoId}`, '_blank'));
+    }
+  }
+
+  renderVertical() {
+    const root = this.contentEl;
+    root.empty();
+
+    const toolbar = root.createDiv({ cls: 'yt-player-toolbar' });
+    toolbar.createDiv({ cls: 'yt-player-title', text: this.detail.title });
+    const actions = toolbar.createDiv({ cls: 'yt-player-actions' });
+    const saveBtn = actions.createEl('button', { cls: 'mod-cta', text: '保存笔记' });
+    saveBtn.addEventListener('click', () => void this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, true));
+    const regenBtn = actions.createEl('button', { text: '重生成字幕' });
+    regenBtn.addEventListener('click', () => this.openTranscribeChoice());
+    const extBtn = actions.createEl('button', { text: '外部打开' });
+    extBtn.addEventListener('click', () => window.open(this.detail.url, '_blank'));
+    const backBtn = actions.createEl('button', { text: '返回看板' });
+    backBtn.addEventListener('click', () => void this.plugin.activateBoardView());
+
+    const vertical = root.createDiv({ cls: 'yt-player-vertical' });
+    const stage = vertical.createDiv({ cls: 'yt-video-stage' });
+    if (this.detail.streamUrl) {
+      const video = stage.createEl('video', {
+        cls: 'yt-native-video',
+        attr: { controls: '', playsinline: '', preload: 'metadata' }
+      });
+      video.src = this.detail.streamUrl;
+      const savedRate = Number(this.plugin.settings.playbackRate || 1);
+      video.playbackRate = savedRate;
+      video.addEventListener('loadedmetadata', () => { video.playbackRate = Number(this.plugin.settings.playbackRate || 1); });
+      video.addEventListener('timeupdate', () => this.syncSubtitleHighlight(video.currentTime));
+      this.videoEl = video;
+    } else {
+      const iframe = stage.createEl('iframe', {
+        attr: {
+          src: `https://www.youtube-nocookie.com/embed/${this.detail.videoId}?rel=0`,
+          allowfullscreen: 'true',
+          style: 'width:100%;height:100%;border:none;'
+        }
+      });
+      void iframe;
+      this.videoEl = null;
+    }
+
+    const details = vertical.createEl('details', { cls: 'yt-desc-details' });
+    details.createEl('summary', { text: `${this.detail.channel} · 视频简介（点击展开）` });
+    details.createDiv({ cls: 'yt-desc-body', text: (this.detail.desc || '暂无简介').trim() });
+
+    const subHeader = vertical.createDiv({ cls: 'yt-sub-header' });
+    subHeader.createSpan({
+      text: this.subtitleRes.lines.length > 0
+        ? `字幕（${this.subtitleRes.lines.length} 条 · ${this.subtitleRes.langDoc || this.subtitleRes.lang}）`
+        : '字幕：暂无可用字幕'
+    });
+
+    const subActions = subHeader.createDiv({ cls: 'yt-sub-actions' });
+    const speedGroup = subActions.createDiv({ cls: 'yt-speed-group' });
+    const currentRate = Number(this.plugin.settings.playbackRate || 1);
+    const speedBtns = [];
+    for (const rate of [0.75, 1, 1.25, 1.5, 2]) {
+      const b = speedGroup.createEl('button', { cls: 'yt-speed-btn', text: `${rate}x` });
+      if (Math.abs(currentRate - rate) < 0.01) b.addClass('is-active');
+      b.addEventListener('click', () => {
+        this.plugin.settings.playbackRate = rate;
+        void this.plugin.saveSettings();
+        if (this.videoEl) this.videoEl.playbackRate = rate;
+        for (const [btn, r] of speedBtns) btn.toggleClass('is-active', r === rate);
+      });
+      speedBtns.push([b, rate]);
+    }
+    const followLabel = subActions.createEl('label', { cls: 'yt-follow-label' });
+    const cb = followLabel.createEl('input', { type: 'checkbox' });
+    cb.checked = this.autoFollow;
+    followLabel.appendText('字幕跟随');
+    cb.addEventListener('change', () => {
+      this.autoFollow = cb.checked;
+      if (this.autoFollow) { this.userScrollPauseUntil = 0; this.scrollToActiveSubtitle(true); }
+    });
+    const jumpBtn = subActions.createEl('button', { text: '回到当前句' });
+    jumpBtn.addEventListener('click', () => { this.userScrollPauseUntil = 0; this.scrollToActiveSubtitle(true); });
+
+    this.transcribePanelEl = vertical.createDiv({ cls: 'yt-transcribe-panel' });
+    this.transcribePanelEl.style.display = 'none';
+    if (this.transcribeState) this.renderTranscribePanel();
+
+    this.subListEl = vertical.createDiv({ cls: 'yt-sub-list' });
+    const pauseScroll = () => { this.userScrollPauseUntil = Date.now() + 6000; };
+    this.subListEl.addEventListener('wheel', pauseScroll, { passive: true });
+    this.subListEl.addEventListener('touchmove', pauseScroll, { passive: true });
+    this.subListEl.addEventListener('mousedown', pauseScroll, { passive: true });
+    this.renderSubtitleRows();
+  }
+
+  renderSubtitleRows() {
+    if (!this.subListEl) return;
+    this.subListEl.empty();
+    this.subRowEls = [];
+    const lines = this.subtitleRes.lines || [];
+    if (lines.length === 0) {
+      const box = this.subListEl.createDiv({ cls: 'yt-empty' });
+      box.createEl('p', { text: '该视频没有可用字幕，可直接点击下方按钮用 AI 或本地 whisper.cpp 生成。' });
+      const b = box.createEl('button', { cls: 'mod-cta', text: '重生成字幕' });
+      b.addEventListener('click', () => this.openTranscribeChoice());
+      return;
+    }
+
+    lines.forEach((line, idx) => {
+      const row = this.subListEl.createDiv({ cls: 'yt-sub-row' });
+      if (idx === this.activeSubIdx) row.addClass('is-active');
+      this.subRowEls.push(row);
+
+      const timeLabel = formatDuration(line.from);
+      const topLine = row.createDiv({ cls: 'yt-sub-line' });
+      const seek = () => {
+        if (this.videoEl) {
+          this.videoEl.currentTime = Math.max(0, line.from);
+          void this.videoEl.play().catch(() => undefined);
+        }
+      };
+      topLine.createSpan({ cls: 'yt-sub-time', text: timeLabel }).addEventListener('click', seek);
+      topLine.createSpan({ cls: 'yt-sub-text', text: line.content }).addEventListener('click', seek);
+
+      const savedThought = this.thoughtsByTime.get(timeLabel) || '';
+      const btn = topLine.createEl('button', { text: savedThought ? '改想法' : '写想法' });
+      btn.addEventListener('click', () => {
+        if (this.editingIdx === idx) {
+          this.editingIdx = -1;
+          this.resumeAfterEdit();
+        } else {
+          this.editingIdx = idx;
+          this.pauseForEdit();
+        }
+        this.renderSubtitleRows();
+      });
+
+      if (this.editingIdx === idx) {
+        const editor = row.createDiv({ cls: 'yt-sub-editor' });
+        const area = editor.createEl('textarea', { attr: { placeholder: `针对「${timeLabel}」写下你的想法（Ctrl+Enter 保存）...` } });
+        area.value = savedThought;
+        setTimeout(() => area.focus(), 20);
+        const acts = editor.createDiv({ cls: 'yt-sub-editor-actions' });
+        acts.createEl('button', { text: '取消' }).addEventListener('click', () => {
+          this.editingIdx = -1;
+          this.resumeAfterEdit();
+          this.renderSubtitleRows();
+        });
+        const save = async () => {
+          const val = area.value.trim();
+          if (val) this.thoughtsByTime.set(timeLabel, val);
+          else this.thoughtsByTime.delete(timeLabel);
+          this.editingIdx = -1;
+          this.resumeAfterEdit();
+          this.renderSubtitleRows();
+          await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
+        };
+        acts.createEl('button', { cls: 'mod-cta', text: '保存想法' }).addEventListener('click', () => void save());
+        area.addEventListener('keydown', (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void save(); }
+        });
+      } else if (savedThought) {
+        row.createDiv({ cls: 'yt-sub-thought', text: `💭 ${savedThought}` });
+      }
+    });
+  }
+
+  pauseForEdit() {
+    if (this.videoEl && !this.videoEl.paused) {
+      this.videoEl.pause();
+      this.pausedByEditor = true;
+    }
+  }
+
+  resumeAfterEdit() {
+    if (this.pausedByEditor && this.videoEl) {
+      this.pausedByEditor = false;
+      void this.videoEl.play().catch(() => undefined);
+    }
+  }
+
+  scrollToActiveSubtitle(force = false) {
+    if (!this.subListEl) return;
+    if (!force && (!this.autoFollow || this.editingIdx !== -1 || Date.now() < this.userScrollPauseUntil)) return;
+    const el = this.subRowEls[this.activeSubIdx];
+    if (!el) return;
+    const top = el.offsetTop - this.subListEl.offsetTop;
+    const h = el.offsetHeight;
+    const listTop = this.subListEl.scrollTop;
+    const listH = this.subListEl.clientHeight;
+    if (force || top < listTop + 20 || top + h > listTop + listH - 20) {
+      this.subListEl.scrollTo({ top: Math.max(0, top - (listH - h) / 2), behavior: 'smooth' });
+    }
+  }
+
+  syncSubtitleHighlight(currentTime) {
+    const lines = this.subtitleRes.lines || [];
+    let hit = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (currentTime >= lines[i].from) hit = i;
+      else break;
+    }
+    if (hit === this.activeSubIdx) return;
+    if (this.activeSubIdx >= 0 && this.subRowEls[this.activeSubIdx]) {
+      this.subRowEls[this.activeSubIdx].removeClass('is-active');
+    }
+    this.activeSubIdx = hit;
+    if (this.subRowEls[hit]) {
+      this.subRowEls[hit].addClass('is-active');
+      this.scrollToActiveSubtitle(false);
+    }
+  }
+
+  openTranscribeChoice() {
+    if (this.isTranscribing || !this.detail) return;
+    new YouTubeTranscribeChoiceModal(this.app, this.plugin, (mode, lang) => {
+      void this.runTranscribe(mode, lang);
+    }).open();
+  }
+
+  stopTranscribeTimer() {
+    if (this.transcribeTimer && typeof clearInterval === 'function') {
+      clearInterval(this.transcribeTimer);
+    }
+    this.transcribeTimer = null;
+  }
+
+  renderTranscribePanel() {
+    const el = this.transcribePanelEl;
+    if (!el) return;
+    const st = this.transcribeState;
+    if (!st) { el.empty(); el.style.display = 'none'; return; }
+    el.style.display = 'flex';
+    el.empty();
+    el.toggleClass('is-error', Boolean(st.error));
+    const elapsed = Math.max(0, Math.floor((Date.now() - st.startedAt) / 1000));
+    const top = el.createDiv({ cls: 'yt-transcribe-top' });
+    top.createSpan({ text: st.error ? `转写失败：${st.error}` : `${st.modeLabel} · ${st.stageText}` });
+    if (st.error) {
+      top.createEl('button', { text: '关闭' }).addEventListener('click', () => { this.transcribeState = null; this.renderTranscribePanel(); });
+      return;
+    }
+    top.createSpan({ text: `${Math.round(st.percent)}% · 已耗时 ${formatDuration(elapsed) || '0:00'}` });
+    const track = el.createDiv({ cls: 'yt-transcribe-track' });
+    track.createDiv({ cls: 'yt-transcribe-fill' }).style.width = `${Math.max(4, Math.min(100, st.percent))}%`;
+  }
+
+  async runTranscribe(mode, lang) {
+    if (this.isTranscribing || !this.detail) return;
+    this.isTranscribing = true;
+    const modeLabel = mode === 'cloud' ? '云端 AI 转写' : '本地 whisper.cpp';
+    this.transcribeState = { modeLabel, stageText: '[1/2] 正在下载纯音频...', percent: 10, startedAt: Date.now(), error: '' };
+    this.renderTranscribePanel();
+    this.transcribeTimer = setInterval(() => { this.renderTranscribePanel(); }, 1000);
+
+    try {
+      const res = await this.plugin.transcribeYouTubeVideo(this.detail.url, mode, lang, (upd) => {
+        if (this.transcribeState) {
+          this.transcribeState.stageText = upd.text;
+          this.transcribeState.percent = upd.percent;
+          this.renderTranscribePanel();
+        }
+      });
+      this.stopTranscribeTimer();
+      this.transcribeState = null;
+      this.renderTranscribePanel();
+      this.subtitleRes = res;
+      this.activeSubIdx = -1;
+      await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
+      this.renderVertical();
+      new Notice(`✅ 已生成 ${res.lines.length} 条字幕并保存笔记`);
+    } catch (err) {
+      this.stopTranscribeTimer();
+      if (this.transcribeState) {
+        this.transcribeState.error = err.message;
+        this.renderTranscribePanel();
+      }
+    } finally {
+      this.isTranscribing = false;
+    }
+  }
+}
+
+class YouTubeBoardPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this.yt = new YouTubeClient(this);
+
+    this.registerView(VIEW_TYPE_YT_BOARD, (leaf) => new YouTubeBoardView(leaf, this));
+    this.registerView(VIEW_TYPE_YT_PLAYER, (leaf) => new YouTubePlayerView(leaf, this));
+
+    this.addRibbonIcon('youtube', 'Open YouTube Board', () => void this.activateBoardView());
+    this.addCommand({
+      id: 'open-youtube-board',
+      name: 'Open YouTube Board',
+      callback: () => void this.activateBoardView()
+    });
+    this.addSettingTab(new YouTubeBoardSettingTab(this.app, this));
+  }
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  async activateBoardView() {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_YT_BOARD)[0];
+    if (!leaf) {
+      leaf = workspace.getLeaf('tab');
+      await leaf.setViewState({ type: VIEW_TYPE_YT_BOARD, active: true });
+    }
+    await workspace.revealLeaf(leaf);
+  }
+
+  async openPlayer(item) {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE_YT_PLAYER)[0];
+    if (!leaf) leaf = workspace.getLeaf('tab');
+    await leaf.setViewState({ type: VIEW_TYPE_YT_PLAYER, active: true, state: { videoItem: item } });
+    await workspace.revealLeaf(leaf);
+  }
+
+  getNotePath(detail) {
+    const base = (this.settings.saveFolder || DEFAULT_SETTINGS.saveFolder).trim();
+    const dir = this.settings.groupByChannel ? `${base}/${sanitizeFileName(detail.channel)}` : base;
+    return { dir, filePath: normalizePath(`${dir}/${sanitizeFileName(detail.title)}.md`) };
+  }
+
+  async ensureFolder(folderPath) {
+    const parts = normalizePath(folderPath).split('/').filter(Boolean);
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      const ex = this.app.vault.getAbstractFileByPath(cur);
+      if (ex instanceof TFolder) continue;
+      if (ex) throw new Error(`路径已被文件占用：${cur}`);
+      await this.app.vault.createFolder(cur);
+    }
+  }
+
+  async loadExistingNoteState(detail) {
+    const { filePath } = this.getNotePath(detail);
+    const ex = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(ex instanceof TFile)) return { thoughts: new Map(), transcript: { lang: '', lines: [] } };
+    const text = await this.app.vault.read(ex);
+    return { thoughts: parseSavedThoughts(text), transcript: parseSavedTranscript(text) };
+  }
+
+  async createNoteFromVideo(item) {
+    const notice = new Notice('正在拉取 YouTube 视频详情与字幕...', 0);
+    try {
+      const detail = await this.yt.fetchVideoDetailAndStream(item.videoId);
+      const local = await this.loadExistingNoteState(detail);
+      notice.hide();
+      await this.saveVideoNote(detail, detail.subtitles, local.thoughts, true);
+    } catch (err) {
+      notice.hide();
+      new Notice(`保存失败：${err.message}`, 6000);
+    }
+  }
+
+  async saveVideoNote(detail, subtitleRes, thoughtsByTime, openAfter = false) {
+    const { dir, filePath } = this.getNotePath(detail);
+    await this.ensureFolder(dir);
+    const lines = subtitleRes?.lines || [];
+    const transcript = lines.length
+      ? lines.map((l) => {
+          const t = formatDuration(l.from);
+          const thought = thoughtsByTime?.get(t);
+          return thought
+            ? `**${t}** · ${l.content}\n\n> 💭 我的想法：${thought.replace(/\n/g, '\n> ')}`
+            : `**${t}** · ${l.content}`;
+        }).join('\n\n')
+      : '> 暂无字幕。';
+
+    const content = [
+      '---',
+      `date: ${formatDateYMD()}`,
+      `source: ${detail.url}`,
+      `videoId: "${detail.videoId}"`,
+      `channel: "${String(detail.channel || '').replace(/"/g, '\\"')}"`,
+      `cover: "${detail.cover || ''}"`,
+      subtitleRes?.lang ? `subtitle_lang: "${subtitleRes.lang}"` : null,
+      'tags:',
+      '  - type/Note',
+      '  - status/seed',
+      '  - subject/english',
+      '---',
+      '',
+      `# ${detail.title}`,
+      '',
+      `- 频道：${detail.channel}`,
+      `- 链接：[前往 YouTube 观看](${detail.url})`,
+      `- 时长：${formatDuration(detail.duration) || '未知'}`,
+      '',
+      detail.desc ? `## 视频简介\n\n${detail.desc.trim()}\n` : '',
+      '## 观看想法与要点',
+      '',
+      '- ',
+      '',
+      '## Transcript',
+      '',
+      transcript,
+      ''
+    ].filter((x) => x !== null).join('\n');
+
+    const ex = this.app.vault.getAbstractFileByPath(filePath);
+    if (ex instanceof TFile) await this.app.vault.modify(ex, content);
+    else await this.app.vault.create(filePath, content);
+    new Notice(`✅ 已保存笔记：${filePath}`);
+    if (openAfter) await this.app.workspace.openLinkText(filePath, '', true);
+  }
+
+  async transcribeYouTubeVideo(videoUrl, mode, lang, onProgress) {
+    const { execFile, fs, os, path } = this.yt.getNodeMods();
+    const cacheDir = path.join(os.homedir(), '.cache', 'obsidian-youtube-board');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const audioOut = path.join(cacheDir, `yt-${stamp}.mp3`);
+    const chunkFiles = [];
+    const runExec = (bin, args, timeout = 300000) =>
+      new Promise((resolve, reject) => {
+        execFile(bin, args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+          if (err) reject(new Error((stderr || err.message || '').trim().slice(-300)));
+          else resolve(stdout || '');
+        });
+      });
+
+    try {
+      await runExec(this.settings.ytDlpPath || 'yt-dlp', [
+        ...this.yt.getBaseArgs(),
+        '-f', 'bestaudio',
+        '-x', '--audio-format', 'mp3', '--audio-quality', '9',
+        '-o', audioOut,
+        videoUrl
+      ]);
+      if (mode === 'local') {
+        const wavOut = path.join(cacheDir, `yt-${stamp}.wav`);
+        const jsonBase = path.join(cacheDir, `yt-w-${stamp}`);
+        chunkFiles.push(wavOut, `${jsonBase}.json`);
+        onProgress({ text: '[2/2] 正在运行本地 whisper.cpp...', percent: 45 });
+        await runExec('ffmpeg', ['-y', '-i', audioOut, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavOut]);
+        await runExec(this.settings.whisperBinPath, ['-m', this.settings.whisperModelPath, '-f', wavOut, '-l', lang || 'auto', '-oj', '-of', jsonBase], 1800000);
+        const raw = JSON.parse(fs.readFileSync(`${jsonBase}.json`, 'utf8'));
+        const lines = (raw.transcription || []).map((s) => ({ from: Number(s.offsets.from || 0) / 1000, to: Number(s.offsets.to || 0) / 1000, content: String(s.text || '').trim() })).filter((l) => l.content);
+        return { lang: 'local-whisper', langDoc: '本地 whisper.cpp', lines };
+      }
+
+      const CHUNK_SEC = 180;
+      const pattern = path.join(cacheDir, `chunk-${stamp}-%03d.mp3`);
+      await runExec('ffmpeg', ['-y', '-i', audioOut, '-f', 'segment', '-segment_time', String(CHUNK_SEC), '-c', 'copy', pattern]);
+      const names = fs.readdirSync(cacheDir).filter((n) => n.startsWith(`chunk-${stamp}-`) && n.endsWith('.mp3')).sort();
+      const files = names.map((n) => path.join(cacheDir, n));
+      chunkFiles.push(...files);
+      const total = files.length;
+      const results = new Array(total);
+      let done = 0;
+      let next = 0;
+      onProgress({ text: `[2/2] 音频已切片（共 ${total} 段），开始 AI 转写...`, percent: 25 });
+      const worker = async () => {
+        while (true) {
+          const i = next++;
+          if (i >= total) break;
+          results[i] = await this.callCloudAsr(fs, path, files[i], lang, i * CHUNK_SEC, CHUNK_SEC);
+          done++;
+          onProgress({ text: `[2/2] AI 转写进度：已完成 ${done} / ${total} 段`, percent: 25 + Math.round((done / total) * 70) });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, total) }, () => worker()));
+      const lines = [];
+      for (const r of results) if (r?.lines) lines.push(...r.lines);
+      return { lang: 'cloud-whisper', langDoc: `云端 AI (${this.settings.cloudAsrModel})`, lines };
+    } finally {
+      for (const f of [audioOut, ...chunkFiles]) {
+        try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
+      }
+    }
+  }
+
+  async callCloudAsr(fs, path, filePath, lang, offsetSec, chunkDurSec) {
+    const baseUrl = (this.settings.cloudAsrBaseUrl || '').trim().replace(/\/+$/, '');
+    const apiKey = (this.settings.cloudAsrApiKey || '').trim();
+    const model = (this.settings.cloudAsrModel || '').trim();
+    const endpoint = baseUrl.endsWith('/audio/transcriptions') ? baseUrl : `${baseUrl}/audio/transcriptions`;
+    const boundary = `----YtBoardBoundary${Date.now().toString(16)}`;
+    const chunks = [];
+    const push = (k, v) => chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+    push('model', model);
+    push('response_format', 'verbose_json');
+    if (lang && lang !== 'auto') push('language', lang);
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${path.basename(filePath)}"\r\nContent-Type: audio/mpeg\r\n\r\n`));
+    chunks.push(fs.readFileSync(filePath));
+    chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+    const body = Buffer.concat(chunks);
+    const resp = await requestUrl({
+      url: endpoint,
+      method: 'POST',
+      throw: false,
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+    });
+    if (resp.status < 200 || resp.status >= 300) throw new Error(`云端转写失败 (${resp.status})`);
+    const data = resp.json || {};
+    if (Array.isArray(data.segments) && data.segments.length) {
+      return { lines: data.segments.map((s) => ({ from: offsetSec + Number(s.start || 0), to: offsetSec + Number(s.end || 0), content: String(s.text || '').trim() })).filter((l) => l.content) };
+    }
+    const parts = String(data.text || '').split(/(?<=[。！？!?.;;\n])/).map((s) => s.trim()).filter(Boolean);
+    const totalChars = parts.reduce((a, s) => a + s.length, 0) || 1;
+    let cur = offsetSec;
+    return {
+      lines: parts.map((text) => {
+        const span = Math.max(1.5, (text.length / totalChars) * chunkDurSec);
+        const from = cur; cur += span;
+        return { from, to: cur, content: text };
+      })
+    };
+  }
+}
+
+class YouTubeBoardSettingTab extends PluginSettingTab {
+  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl('h2', { text: 'YouTube Board 设置' });
+
+    new Setting(containerEl)
+      .setName('浏览器 Cookie 来源')
+      .setDesc('选「自动检测」会依次检查本机已登录 YouTube 的 Chrome / Chromium / Edge / Firefox。')
+      .addDropdown((dd) =>
+        dd
+          .addOption('auto', '自动检测（推荐）')
+          .addOption('chrome', 'Google Chrome')
+          .addOption('chromium', 'Chromium')
+          .addOption('edge', 'Microsoft Edge')
+          .addOption('firefox', 'Firefox')
+          .addOption('file', '手动指定 cookies.txt')
+          .setValue(this.plugin.settings.browser)
+          .onChange(async (val) => {
+            this.plugin.settings.browser = val;
+            this.plugin.yt.detectedBrowser = '';
+            await this.plugin.saveSettings();
+            this.display();
+          })
+      );
+
+    if (this.plugin.settings.browser === 'file') {
+      new Setting(containerEl)
+        .setName('cookies.txt 文件路径')
+        .addText((t) => t.setValue(this.plugin.settings.cookiesFilePath || '').onChange(async (v) => { this.plugin.settings.cookiesFilePath = v.trim(); await this.plugin.saveSettings(); }));
+    }
+
+    new Setting(containerEl)
+      .setName('检测浏览器登录状态')
+      .addButton((btn) => btn.setButtonText('立即检测').setCta().onClick(async () => {
+        const res = await this.plugin.yt.detectLoggedInBrowser();
+        new Notice(res.ok ? `✅ ${res.message}` : `⚠️ ${res.message}`, 6000);
+      }));
+
+    new Setting(containerEl)
+      .setName('HTTP/HTTPS 代理')
+      .setDesc('国内访问 YouTube 需要代理，例如 http://127.0.0.1:7897')
+      .addText((t) => t.setValue(this.plugin.settings.proxy || '').onChange(async (v) => { this.plugin.settings.proxy = v.trim(); await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('笔记保存目录')
+      .addText((t) => t.setValue(this.plugin.settings.saveFolder || '').onChange(async (v) => { this.plugin.settings.saveFolder = v.trim() || DEFAULT_SETTINGS.saveFolder; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('AI 转写网关 Base URL（默认本机 Magpie）')
+      .addText((t) => t.setValue(this.plugin.settings.cloudAsrBaseUrl || '').onChange(async (v) => { this.plugin.settings.cloudAsrBaseUrl = v.trim(); await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('AI 转写模型名')
+      .addText((t) => t.setValue(this.plugin.settings.cloudAsrModel || '').onChange(async (v) => { this.plugin.settings.cloudAsrModel = v.trim(); await this.plugin.saveSettings(); }));
+  }
+}
+
+module.exports = YouTubeBoardPlugin;
+module.exports.default = YouTubeBoardPlugin;
