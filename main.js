@@ -1897,7 +1897,24 @@ class YouTubeBoardPlugin extends Plugin {
         while (true) {
           const i = next++;
           if (i >= total) break;
-          results[i] = await this.callCloudAsr(fs, path, files[i], lang, i * CHUNK_SEC, CHUNK_SEC);
+          let res = null;
+          let lastErr = null;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              res = await this.callCloudAsr(fs, path, files[i], lang, i * CHUNK_SEC, CHUNK_SEC);
+              break;
+            } catch (err) {
+              lastErr = err;
+              const retryable = /超时|ECONNRESET|ETIMEDOUT|network|500|502|503|504/i.test(String(err?.message || err));
+              if (attempt === 0 && retryable) {
+                onProgress({ text: `[2/2] 第 ${i + 1} 段网络波动，正在自动重试...`, percent: 25 + Math.round((done / total) * 70) });
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (!res && lastErr) throw lastErr;
+          results[i] = res;
           done++;
           onProgress({ text: `[2/2] AI 转写进度：已完成 ${done} / ${total} 段`, percent: 25 + Math.round((done / total) * 70) });
         }
@@ -1917,6 +1934,9 @@ class YouTubeBoardPlugin extends Plugin {
     const baseUrl = (this.settings.cloudAsrBaseUrl || '').trim().replace(/\/+$/, '');
     const apiKey = (this.settings.cloudAsrApiKey || '').trim();
     const model = (this.settings.cloudAsrModel || '').trim();
+    if (!baseUrl) throw new Error('请先在设置页填写 AI 转写 Base URL');
+    if (!apiKey) throw new Error('请先在设置页填写 AI 转写 API Key');
+    if (!model) throw new Error('请先在设置页填写 AI 转写模型名');
     const endpoint = baseUrl.endsWith('/audio/transcriptions') ? baseUrl : `${baseUrl}/audio/transcriptions`;
     const boundary = `----YtBoardBoundary${Date.now().toString(16)}`;
     const chunks = [];
@@ -1928,13 +1948,20 @@ class YouTubeBoardPlugin extends Plugin {
     chunks.push(fs.readFileSync(filePath));
     chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`));
     const body = Buffer.concat(chunks);
-    const resp = await requestUrl({
-      url: endpoint,
-      method: 'POST',
-      throw: false,
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
-      body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+    const timeoutPromise = new Promise((_, reject) => {
+      const t = setTimeout(() => reject(new Error('单段 AI 转写超时（90s）')), 90 * 1000);
+      if (t.unref) t.unref();
     });
+    const resp = await Promise.race([
+      requestUrl({
+        url: endpoint,
+        method: 'POST',
+        throw: false,
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+      }),
+      timeoutPromise
+    ]);
     if (resp.status < 200 || resp.status >= 300) throw new Error(`云端转写失败 (${resp.status})`);
     const data = resp.json || {};
     if (Array.isArray(data.segments) && data.segments.length) {
@@ -1970,26 +1997,33 @@ class YouTubeBoardPlugin extends Plugin {
         percent: Math.round((b / totalBatches) * 90) + 5
       });
 
-      const resp = await requestUrl({
-        url: endpoint,
-        method: 'POST',
-        throw: false,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          messages: [
-            {
-              role: 'system',
-              content: '你是专业字幕翻译员。把用户提供的编号字幕逐条翻译为自然、简洁的简体中文。严格按相同的「编号. 中文译文」格式每行输出一条，不要添加任何解释、前言或多余空行。'
-            },
-            { role: 'user', content: numbered }
-          ]
-        })
+      const timeoutPromise = new Promise((_, reject) => {
+        const t = setTimeout(() => reject(new Error('字幕翻译超时（90s）')), 90 * 1000);
+        if (t.unref) t.unref();
       });
+      const resp = await Promise.race([
+        requestUrl({
+          url: endpoint,
+          method: 'POST',
+          throw: false,
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            messages: [
+              {
+                role: 'system',
+                content: '你是专业字幕翻译员。把用户提供的编号字幕逐条翻译为自然、简洁的简体中文。严格按相同的「编号. 中文译文」格式每行输出一条，不要添加任何解释、前言或多余空行。'
+              },
+              { role: 'user', content: numbered }
+            ]
+          })
+        }),
+        timeoutPromise
+      ]);
       if (resp.status < 200 || resp.status >= 300) {
         throw new Error(`翻译接口报错 (${resp.status})：${String(resp.text || '').slice(0, 120)}`);
       }
