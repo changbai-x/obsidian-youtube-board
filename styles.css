@@ -79,10 +79,40 @@
   flex-wrap: wrap;
 }
 
-.yt-search-input {
+.yt-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   flex: 1;
   min-width: 180px;
-  max-width: 340px;
+  max-width: 360px;
+}
+
+.yt-search-input {
+  width: 100%;
+  padding-right: 28px;
+}
+
+.yt-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 1;
+  font-size: 1.05em;
+}
+
+.yt-search-clear:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
 }
 
 .yt-scroll {

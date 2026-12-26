@@ -614,6 +614,10 @@ class YouTubeBoardView extends ItemView {
 
   async onClose() {
     this.stopLoginPoll();
+    if (this._keyHandler) {
+      this.contentEl?.removeEventListener?.('keydown', this._keyHandler);
+      this._keyHandler = null;
+    }
   }
 
   stopLoginPoll() {
@@ -771,6 +775,8 @@ class YouTubeBoardView extends ItemView {
 
   render() {
     const root = this.contentEl;
+    const prevSearch = root.querySelector?.('.yt-search-input');
+    const hadSearchFocus = Boolean(prevSearch && root.ownerDocument?.activeElement === prevSearch);
     root.empty();
 
     const header = root.createDiv({ cls: 'yt-board-header' });
@@ -810,7 +816,9 @@ class YouTubeBoardView extends ItemView {
       const btn = tabs.createEl('button', { cls: 'yt-tab-btn', text: label });
       if (this.activeTab === id) btn.addClass('is-active');
       btn.addEventListener('click', () => {
+        if (this.activeTab === id) return;
         this.activeTab = id;
+        this.searchQuery = '';
         void this.loadTab(id, false);
       });
     }
@@ -818,16 +826,54 @@ class YouTubeBoardView extends ItemView {
     let scrollEl;
     if (this.activeTab !== 'stats') {
       const toolbar = root.createDiv({ cls: 'yt-toolbar' });
-      const search = toolbar.createEl('input', {
+      const searchWrap = toolbar.createDiv({ cls: 'yt-search-wrap' });
+      const search = searchWrap.createEl('input', {
         cls: 'yt-search-input',
         type: 'search',
-        attr: { placeholder: '搜索标题或频道...' }
+        attr: { placeholder: '搜索标题或频道（按 / 聚焦）...' }
       });
       search.value = this.searchQuery;
+      if (hadSearchFocus) search.focus?.({ preventScroll: true });
+      const clearBtn = searchWrap.createEl('button', {
+        cls: 'yt-search-clear',
+        text: '×',
+        attr: { type: 'button', title: '清空搜索 (Esc)', 'aria-label': '清空搜索' }
+      });
+      const syncClear = () => {
+        if (clearBtn.style) clearBtn.style.display = this.searchQuery ? '' : 'none';
+      };
+      syncClear();
+      clearBtn.addEventListener('click', () => {
+        this.searchQuery = '';
+        search.value = '';
+        syncClear();
+        this.renderScrollBody(scrollEl);
+        search.focus?.({ preventScroll: true });
+      });
       search.addEventListener('input', () => {
         this.searchQuery = search.value;
+        syncClear();
         this.renderScrollBody(scrollEl);
       });
+      search.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this.searchQuery) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.searchQuery = '';
+          search.value = '';
+          syncClear();
+          this.renderScrollBody(scrollEl);
+        }
+      });
+      if (this._keyHandler) root.removeEventListener?.('keydown', this._keyHandler);
+      this._keyHandler = (e) => {
+        if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+        const tag = String(e.target?.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return;
+        e.preventDefault();
+        search.focus?.({ preventScroll: true });
+      };
+      root.addEventListener?.('keydown', this._keyHandler);
       if (this.activeTab === 'daily') {
         const nextBatchBtn = toolbar.createEl('button', { text: this.loading ? '推荐中...' : '换一批' });
         nextBatchBtn.disabled = this.loading;
@@ -883,6 +929,13 @@ class YouTubeBoardView extends ItemView {
       const empty = scrollEl.createDiv({ cls: 'yt-empty' });
       if (this.loading) {
         empty.createEl('p', { text: '正在拉取 YouTube 视频...' });
+      } else if (raw.length > 0 && q) {
+        empty.createEl('p', { text: `当前已加载 ${raw.length} 条视频，没有匹配「${this.searchQuery.trim()}」的结果。` });
+        const resetBtn = empty.createEl('button', { text: '清空搜索条件' });
+        resetBtn.addEventListener('click', () => {
+          this.searchQuery = '';
+          this.render();
+        });
       } else if (this.lastMissingDeps) {
         empty.createEl('p', { text: this.statusText || '缺少浏览器 Cookie 解密依赖（python3-secretstorage）。' });
       } else {
