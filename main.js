@@ -956,6 +956,13 @@ class YouTubeBoardView extends ItemView {
       };
       root.addEventListener?.('keydown', this._keyHandler);
       if (this.activeTab === 'daily') {
+        const manageBlockedBtn = toolbar.createEl('button', { text: '屏蔽管理' });
+        manageBlockedBtn.addEventListener('click', () => {
+          new YouTubeBlockedModal(this.app, this.plugin, () => {
+            this.itemsByTab.delete('daily');
+            void this.loadTab('daily', true);
+          }).open();
+        });
         const nextBatchBtn = toolbar.createEl('button', { text: this.loading ? '推荐中...' : '换一批' });
         nextBatchBtn.disabled = this.loading;
         nextBatchBtn.addEventListener('click', () => {
@@ -973,16 +980,83 @@ class YouTubeBoardView extends ItemView {
   renderScrollBody(scrollEl) {
     scrollEl.empty();
     if (this.activeTab === 'stats') {
+      const progressMap = this.plugin.settings.watchProgressById && typeof this.plugin.settings.watchProgressById === 'object'
+        ? this.plugin.settings.watchProgressById
+        : {};
+      let doneCount = 0;
+      let doingCount = 0;
+      const doingRecords = [];
+      for (const [videoId, rec] of Object.entries(progressMap)) {
+        if (!rec || typeof rec !== 'object') continue;
+        const dur = Number(rec.duration || 0);
+        const prog = Number(rec.progress || 0);
+        const isDone = Boolean(rec.completed === true || (rec.completed !== false && dur > 0 && prog / dur >= 0.9));
+        if (isDone) doneCount++;
+        else if (prog > 0) {
+          doingCount++;
+          doingRecords.push({ videoId, progress: prog, duration: dur, updatedAt: Number(rec.updatedAt || 0) });
+        }
+      }
+      const totalTracked = doneCount + doingCount;
+      const doneRate = totalTracked > 0 ? `${Math.round((doneCount / totalTracked) * 100)}%` : '0%';
       const summary = scrollEl.createDiv({ cls: 'yt-stats-summary' });
       for (const [label, value] of [
         ['本地视频笔记', this.localNotes.length],
+        ['已看完视频', doneCount],
+        ['学习中视频', doingCount],
+        ['学习完成率', doneRate],
         ['稍后再看', (this.itemsByTab.get('watchlater') || []).length],
-        ['历史记录', (this.itemsByTab.get('history') || []).length],
         ['订阅动态', (this.itemsByTab.get('subscriptions') || []).length]
       ]) {
         const c = summary.createDiv({ cls: 'yt-stat-card' });
         c.createDiv({ cls: 'yt-stat-value', text: String(value) });
         c.createDiv({ cls: 'yt-stat-label', text: label });
+      }
+      if (doingRecords.length > 0) {
+        doingRecords.sort((a, b) => b.updatedAt - a.updatedAt);
+        const known = new Map();
+        for (const list of this.itemsByTab.values()) {
+          for (const it of list || []) if (it?.videoId && !known.has(it.videoId)) known.set(it.videoId, it);
+        }
+        const rSec = scrollEl.createDiv({ cls: 'yt-stats-section' });
+        rSec.createEl('h4', { text: `最近学习中（一键续播 · Top ${Math.min(5, doingRecords.length)}）` });
+        const rList = rSec.createDiv({ cls: 'yt-local-list' });
+        for (const rec of doingRecords.slice(0, 5)) {
+          const hit = known.get(rec.videoId);
+          const row = rList.createDiv({ cls: 'yt-local-item' });
+          const link = row.createSpan({ cls: 'yt-local-link', text: hit?.title || rec.videoId });
+          link.addEventListener('click', () => {
+            void this.plugin.openPlayer(hit || { videoId: rec.videoId, title: rec.videoId, channel: '', duration: rec.duration, url: `https://www.youtube.com/watch?v=${rec.videoId}` });
+          });
+          const pct = rec.duration > 0 ? `${Math.round((rec.progress / rec.duration) * 100)}%` : '';
+          row.createSpan({ text: [`看到 ${formatDuration(rec.progress) || '0:00'}`, pct].filter(Boolean).join(' · '), attr: { style: 'color:var(--text-muted);font-size:0.8em;' } });
+        }
+      }
+      const chCounter = new Map();
+      const bump = (name) => { if (name) chCounter.set(name, (chCounter.get(name) || 0) + 1); };
+      for (const n of this.localNotes) bump(n.channel);
+      for (const list of this.itemsByTab.values()) for (const it of list || []) bump(it.channel);
+      const topChannels = Array.from(chCounter.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8);
+      if (topChannels.length > 0) {
+        const chSec = scrollEl.createDiv({ cls: 'yt-stats-section' });
+        chSec.createEl('h4', { text: '常看 / 已收录频道分布（Top 8）' });
+        const maxVal = topChannels[0][1];
+        for (const [ch, count] of topChannels) {
+          const row = chSec.createDiv({ cls: 'yt-bar-row' });
+          row.createSpan({ cls: 'yt-bar-name', text: ch });
+          const track = row.createDiv({ cls: 'yt-bar-track' });
+          track.createDiv({ cls: 'yt-bar-fill' }).style.width = `${Math.max(6, Math.round((count / maxVal) * 100))}%`;
+          row.createSpan({ cls: 'yt-bar-count', text: String(count) });
+        }
+      }
+      const bChCount = (this.plugin.settings.dailyBlockedChannels || []).length;
+      const bIdCount = (this.plugin.settings.dailyBlockedIds || []).length;
+      if (bChCount > 0 || bIdCount > 0) {
+        const bSec = scrollEl.createDiv({ cls: 'yt-stats-section' });
+        const row = bSec.createDiv({ cls: 'yt-blocked-row' });
+        row.createSpan({ text: `每日推荐已屏蔽：${bChCount} 个频道、${bIdCount} 个视频` });
+        const btn = row.createEl('button', { text: '管理屏蔽清单' });
+        btn.addEventListener('click', () => new YouTubeBlockedModal(this.app, this.plugin, () => { this.itemsByTab.delete('daily'); this.render(); }).open());
       }
       const sec = scrollEl.createDiv({ cls: 'yt-stats-section' });
       sec.createEl('h4', { text: `本地视频笔记（${this.plugin.settings.saveFolder} · ${this.localNotes.length} 篇）` });
@@ -1878,6 +1952,70 @@ class YouTubePlayerView extends ItemView {
     } finally {
       this.isTranscribing = false;
     }
+  }
+}
+
+class YouTubeBlockedModal extends Modal {
+  constructor(app, plugin, onChanged) {
+    super(app);
+    this.plugin = plugin;
+    this.onChanged = onChanged;
+  }
+
+  onOpen() { this.render(); }
+  onClose() { this.contentEl.empty(); }
+
+  render() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl('h3', { text: 'YouTube 每日推荐 · 屏蔽管理' });
+    const ids = Array.isArray(this.plugin.settings.dailyBlockedIds) ? [...this.plugin.settings.dailyBlockedIds] : [];
+    const channels = Array.isArray(this.plugin.settings.dailyBlockedChannels) ? [...this.plugin.settings.dailyBlockedChannels] : [];
+
+    contentEl.createEl('h4', { text: `已屏蔽频道（${channels.length}）` });
+    if (!channels.length) contentEl.createDiv({ cls: 'yt-blocked-empty', text: '暂无已屏蔽频道' });
+    else {
+      const list = contentEl.createDiv({ cls: 'yt-blocked-list' });
+      for (const name of channels) {
+        const row = list.createDiv({ cls: 'yt-blocked-row' });
+        row.createSpan({ text: name });
+        row.createEl('button', { text: '解除屏蔽' }).addEventListener('click', async () => {
+          this.plugin.settings.dailyBlockedChannels = channels.filter((x) => x !== name);
+          await this.plugin.saveSettings();
+          this.render();
+          this.onChanged?.();
+        });
+      }
+    }
+
+    contentEl.createEl('h4', { text: `已屏蔽视频 ID（${ids.length}）` });
+    if (!ids.length) contentEl.createDiv({ cls: 'yt-blocked-empty', text: '暂无已屏蔽视频' });
+    else {
+      const list = contentEl.createDiv({ cls: 'yt-blocked-list' });
+      for (const vid of ids) {
+        const row = list.createDiv({ cls: 'yt-blocked-row' });
+        row.createSpan({ text: vid });
+        row.createEl('button', { text: '解除屏蔽' }).addEventListener('click', async () => {
+          this.plugin.settings.dailyBlockedIds = ids.filter((x) => x !== vid);
+          await this.plugin.saveSettings();
+          this.render();
+          this.onChanged?.();
+        });
+      }
+    }
+
+    const footer = contentEl.createDiv({ cls: 'yt-blocked-footer' });
+    const clearBtn = footer.createEl('button', { text: '清空全部屏蔽' });
+    clearBtn.disabled = !ids.length && !channels.length;
+    clearBtn.addEventListener('click', async () => {
+      this.plugin.settings.dailyBlockedIds = [];
+      this.plugin.settings.dailyBlockedChannels = [];
+      await this.plugin.saveSettings();
+      new Notice('已清空全部 YouTube 屏蔽记录');
+      this.render();
+      this.onChanged?.();
+    });
+    footer.createEl('button', { cls: 'mod-cta', text: '完成' }).addEventListener('click', () => this.close());
   }
 }
 
