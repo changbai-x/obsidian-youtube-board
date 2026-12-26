@@ -1430,7 +1430,7 @@ class YouTubePlayerView extends ItemView {
       if (idx === this.activeSubIdx) row.addClass('is-active');
       this.subRowEls.push(row);
 
-      const timeLabel = formatDuration(line.from);
+      const timeLabel = formatDuration(line.from) || '0:00';
       const topLine = row.createDiv({ cls: 'yt-sub-line' });
       const seek = () => {
         if (this.videoEl) {
@@ -1460,21 +1460,45 @@ class YouTubePlayerView extends ItemView {
         area.value = savedThought;
         setTimeout(() => area.focus(), 20);
         const acts = editor.createDiv({ cls: 'yt-sub-editor-actions' });
-        acts.createEl('button', { text: '取消' }).addEventListener('click', () => {
+        const cancelBtn = acts.createEl('button', { text: '取消' });
+        cancelBtn.addEventListener('click', () => {
           this.editingIdx = -1;
           this.resumeAfterEdit();
           this.renderSubtitleRows();
         });
+        let saving = false;
+        const saveBtn = acts.createEl('button', { cls: 'mod-cta', text: '保存想法' });
         const save = async () => {
+          if (saving) return;
+          saving = true;
+          const token = this.loadToken;
           const val = area.value.trim();
-          if (val) this.thoughtsByTime.set(timeLabel, val);
-          else this.thoughtsByTime.delete(timeLabel);
+          const nextThoughts = new Map(this.thoughtsByTime);
+          if (val) nextThoughts.set(timeLabel, val);
+          else nextThoughts.delete(timeLabel);
+          area.disabled = true;
+          saveBtn.disabled = true;
+          cancelBtn.disabled = true;
+          try {
+            await this.plugin.saveVideoNote(this.detail, this.subtitleRes, nextThoughts, false);
+          } catch (err) {
+            if (token === this.loadToken) {
+              saving = false;
+              area.disabled = false;
+              saveBtn.disabled = false;
+              cancelBtn.disabled = false;
+              area.focus();
+            }
+            new Notice(`保存想法失败（已保留草稿）：${err instanceof Error ? err.message : String(err)}`, 6000);
+            return;
+          }
+          if (token !== this.loadToken) return;
+          this.thoughtsByTime = nextThoughts;
           this.editingIdx = -1;
           this.resumeAfterEdit();
           this.renderSubtitleRows();
-          await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
         };
-        acts.createEl('button', { cls: 'mod-cta', text: '保存想法' }).addEventListener('click', () => void save());
+        saveBtn.addEventListener('click', () => void save());
         area.addEventListener('keydown', (e) => {
           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void save(); }
         });
