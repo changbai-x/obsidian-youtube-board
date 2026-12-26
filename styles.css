@@ -865,3 +865,24 @@
   padding-top: 8px;
   border-top: 1px solid var(--background-modifier-border);
 }
+
+/* AI 总结预览弹窗 */
+.yt-summary-preview {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 0.9em;
+  line-height: 1.55;
+}
+
+.yt-summary-preview h3 {
+  margin: 8px 0 6px;
+}
+
+.yt-summary-preview ul {
+  margin: 4px 0;
+  padding-left: 20px;
+}

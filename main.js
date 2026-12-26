@@ -1,5 +1,6 @@
 const {
   ItemView,
+  MarkdownRenderer,
   Modal,
   Notice,
   Platform,
@@ -102,6 +103,73 @@ function parseSavedThoughts(mdText) {
     if (t) map.set(match[1], t);
   }
   return map;
+}
+
+const YT_SUMMARY_START = '<!-- yt-summary:start -->';
+const YT_SUMMARY_END = '<!-- yt-summary:end -->';
+
+// 把字幕行压缩为「[时间] 文本」清单；超长时逐步增大抽样步长并保留首尾行
+function buildSubtitleDigestText(lines, maxChars = 12000) {
+  if (!Array.isArray(lines) || lines.length === 0) return '';
+  const render = (rows) => rows
+    .map((l) => `[${formatDuration(l.from) || '0:00'}] ${String(l.content || '').trim()}`)
+    .filter((s) => s.length > 4)
+    .join('\n');
+  const full = render(lines);
+  if (full.length <= maxChars) return full;
+  let out = full;
+  for (let step = 2; step < lines.length; step++) {
+    const sampled = lines.filter((_, i) => i % step === 0 || i === lines.length - 1);
+    out = render(sampled);
+    if (out.length <= maxChars) break;
+  }
+  return out;
+}
+
+// 按字幕行边界切块，单块不超过 chunkSize 字符，避免超出模型上下文
+function chunkDigestText(text, chunkSize = 9000) {
+  const rows = String(text || '').split('\n').filter(Boolean);
+  if (rows.length === 0) return [];
+  const chunks = [];
+  let cur = [];
+  let len = 0;
+  for (const row of rows) {
+    if (cur.length > 0 && len + row.length + 1 > chunkSize) {
+      chunks.push(cur.join('\n'));
+      cur = [];
+      len = 0;
+    }
+    cur.push(row);
+    len += row.length + 1;
+  }
+  if (cur.length > 0) chunks.push(cur.join('\n'));
+  return chunks;
+}
+
+function buildYtSummaryBlock(summaryMd) {
+  return `${YT_SUMMARY_START}\n### 🤖 AI 总结\n\n${String(summaryMd || '').trim()}\n${YT_SUMMARY_END}`;
+}
+
+// 只在「观看想法与要点」区内替换/追加 AI 摘要标记块，手写想法与正文完全不碰
+function mergeYtSummaryBlock(note, summaryBlock) {
+  const headingMatch = note.match(/^## 观看想法与要点[ \t]*\r?\n/m);
+  if (!headingMatch) {
+    throw new Error('笔记中缺少「观看想法与要点」区块，已停止写入。');
+  }
+  const afterStart = headingMatch.index + headingMatch[0].length;
+  const rest = note.slice(afterStart);
+  const nextH2 = rest.match(/^## [^\r\n]+/m);
+  const sectionEnd = nextH2 ? afterStart + nextH2.index : note.length;
+  const section = note.slice(afterStart, sectionEnd);
+  const startIdx = section.indexOf(YT_SUMMARY_START);
+  const endIdx = section.indexOf(YT_SUMMARY_END);
+  let newSection;
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    newSection = section.slice(0, startIdx) + summaryBlock + section.slice(endIdx + YT_SUMMARY_END.length);
+  } else {
+    newSection = section.replace(/\s*$/, '') + '\n\n' + summaryBlock + '\n';
+  }
+  return note.slice(0, afterStart) + newSection + note.slice(sectionEnd);
 }
 
 function ytBlockFingerprint(text) {
@@ -1295,6 +1363,7 @@ class YouTubePlayerView extends ItemView {
     this.subSearchQuery = '';
     this.subSearchMatchIdx = 0;
     this.subMatchIndices = [];
+    this.isSummarizing = false;
   }
 
   registerOverlayCleanup(fn) {
@@ -1401,6 +1470,11 @@ class YouTubePlayerView extends ItemView {
     });
     const saveBtn = actions.createEl('button', { cls: 'mod-cta', text: '保存笔记' });
     saveBtn.addEventListener('click', () => void this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, true));
+    const summaryBtn = actions.createEl('button', {
+      text: 'AI 总结',
+      attr: { type: 'button', title: '用本机 Magpie AI 生成摘要、要点与章节时间轴并写入笔记' }
+    });
+    summaryBtn.addEventListener('click', () => void this.summarizeToNote());
     const regenBtn = actions.createEl('button', { text: '重生成字幕' });
     regenBtn.addEventListener('click', () => this.openTranscribeChoice());
     const srtBtn = actions.createEl('button', { text: '导出 SRT' });
@@ -1816,6 +1890,45 @@ class YouTubePlayerView extends ItemView {
     this.registerOverlayCleanup(() => root.removeEventListener('keydown', onKeyDown));
   }
 
+  async summarizeToNote() {
+    if (this.isSummarizing) return;
+    const lines = this.subtitleRes?.lines || [];
+    if (!this.detail || lines.length === 0) {
+      new Notice('当前视频没有可用字幕，请先生成字幕再做 AI 总结');
+      return;
+    }
+    this.isSummarizing = true;
+    const loading = new Notice('正在用本机 Magpie AI 生成学习总结...', 0);
+    try {
+      const notePath = this.plugin.getNotePath(this.detail).filePath;
+      const existed = this.app.vault.getAbstractFileByPath(notePath);
+      if (!(existed instanceof TFile)) {
+        await this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, false);
+      }
+      const summaryMd = await this.plugin.summarizeSubtitleWithAi(
+        lines,
+        { title: this.detail.title, channel: this.detail.channel },
+        (msg) => {
+          if (loading.setMessage) loading.setMessage(msg);
+        }
+      );
+      loading.hide();
+      new YouTubeSummaryPreviewModal(this.app, summaryMd, async () => {
+        try {
+          const path = await this.plugin.writeAiSummaryToNote(this.detail, summaryMd);
+          new Notice(`✅ AI 总结已写入「观看想法与要点」区：${path}`);
+        } catch (err) {
+          new Notice(`写入失败：${err instanceof Error ? err.message : String(err)}`, 6000);
+        }
+      }).open();
+    } catch (err) {
+      loading.hide();
+      new Notice(`AI 总结失败：${err instanceof Error ? err.message : String(err)}`, 6000);
+    } finally {
+      this.isSummarizing = false;
+    }
+  }
+
   pauseForEdit() {
     if (this.videoEl && !this.videoEl.paused) {
       this.videoEl.pause();
@@ -2002,6 +2115,40 @@ class YouTubePlayerView extends ItemView {
     } finally {
       this.isTranscribing = false;
     }
+  }
+}
+
+class YouTubeSummaryPreviewModal extends Modal {
+  constructor(app, summaryMd, onConfirm) {
+    super(app);
+    this.summaryMd = summaryMd;
+    this.onConfirm = onConfirm;
+  }
+
+  async onOpen() {
+    const el = this.contentEl;
+    el.empty();
+    el.addClass('yt-summary-modal');
+    el.createEl('h3', { text: '🤖 AI 学习总结预览' });
+    el.createEl('p', {
+      text: '确认后写入笔记的「观看想法与要点」区块；手写想法与正文完全保留，重复生成只替换 AI 区块。'
+    });
+    const box = el.createDiv({ cls: 'yt-summary-preview' });
+    try {
+      await MarkdownRenderer.render(this.app, this.summaryMd, box, '', this);
+    } catch (_) {
+      box.createEl('div', { text: this.summaryMd });
+    }
+    const actions = el.createDiv({ cls: 'yt-toolbar' });
+    actions.createEl('button', { text: '取消' }).addEventListener('click', () => this.close());
+    actions.createEl('button', { cls: 'mod-cta', text: '写入笔记' }).addEventListener('click', () => {
+      this.close();
+      this.onConfirm?.();
+    });
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 
@@ -2249,6 +2396,77 @@ class YouTubeBoardPlugin extends Plugin {
     }
     if (openAfter) await this.app.workspace.openLinkText(filePath, '', true);
     return true;
+  }
+
+  async callAiChat(messages, timeoutMs = 90 * 1000) {
+    const baseUrl = (this.settings.cloudAsrBaseUrl || DEFAULT_SETTINGS.cloudAsrBaseUrl).trim().replace(/\/+$/, '');
+    const apiKey = (this.settings.cloudAsrApiKey || DEFAULT_SETTINGS.cloudAsrApiKey).trim();
+    const model = (this.settings.translateModel || DEFAULT_SETTINGS.translateModel).trim();
+    if (!baseUrl) throw new Error('未配置 AI Base URL（设置页 AI 转写网关同源）');
+    const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    const timeoutPromise = new Promise((_, reject) => {
+      const t = setTimeout(() => reject(new Error('AI 总结请求超时（90s）')), timeoutMs);
+      if (t.unref) t.unref();
+    });
+    const resp = await Promise.race([
+      requestUrl({
+        url: endpoint,
+        method: 'POST',
+        throw: false,
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, temperature: 0.3, messages })
+      }),
+      timeoutPromise
+    ]);
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`AI 接口报错 (${resp.status})：${String(resp.text || '').slice(0, 120)}`);
+    }
+    const content = String(resp.json?.choices?.[0]?.message?.content || '').trim();
+    if (!content) throw new Error('AI 返回了空总结');
+    return content.replace(/^```(?:markdown)?\s*/i, '').replace(/```\s*$/, '').trim();
+  }
+
+  async summarizeSubtitleWithAi(lines, meta = {}, onProgress = null) {
+    const digest = buildSubtitleDigestText(lines, 12000);
+    if (!digest) throw new Error('当前视频没有可用于总结的字幕');
+    const titleLine = [
+      `视频标题：${meta.title || '未知'}`,
+      meta.channel ? `频道：${meta.channel}` : ''
+    ].filter(Boolean).join('\n');
+    const chunks = chunkDigestText(digest, 9000);
+    const buildFinalMessages = (content, extra = '') => [
+      {
+        role: 'system',
+        content: '你是视频学习笔记助手。根据带时间戳的字幕内容，输出简体中文学习总结。严格按以下 Markdown 结构输出，不要解释、不要代码块标记：\n### 核心摘要\n（3~5 句概括视频讲了什么、结论是什么）\n### 关键要点\n- [mm:ss] 要点（5~10 条，每条一句话并带时间戳）\n### 章节时间轴\n- [mm:ss] 章节名（3~8 个，按内容结构划分）'
+      },
+      { role: 'user', content: `${titleLine}\n\n${extra}\n\n字幕内容（时间戳 + 文本）：\n${content}`.trim() }
+    ];
+    if (chunks.length <= 1) {
+      return await this.callAiChat(buildFinalMessages(digest));
+    }
+    const partials = [];
+    for (let i = 0; i < chunks.length; i++) {
+      onProgress?.(`分段提炼要点 ${i + 1} / ${chunks.length}...`);
+      partials.push(await this.callAiChat([
+        { role: 'system', content: '你是视频学习笔记助手。从下面的分段字幕中提炼 5~10 条带时间戳的关键要点，每条一句话，直接输出列表，不要解释。' },
+        { role: 'user', content: `${titleLine}\n\n分段字幕：\n${chunks[i]}` }
+      ]));
+    }
+    onProgress?.('正在合并分段要点为最终总结...');
+    return await this.callAiChat(buildFinalMessages(partials.join('\n\n'), '以下是从完整视频各分段提炼出的要点，请合并去重后输出最终总结：'));
+  }
+
+  async writeAiSummaryToNote(detail, summaryMd) {
+    const { filePath } = this.getNotePath(detail);
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(file instanceof TFile)) {
+      throw new Error('笔记尚未创建，请先点击「保存笔记」再做 AI 总结');
+    }
+    const note = await this.app.vault.read(file);
+    checkYtNoteIdentity(note, detail);
+    const merged = mergeYtSummaryBlock(note, buildYtSummaryBlock(summaryMd));
+    await this.app.vault.modify(file, merged);
+    return filePath;
   }
 
   async transcribeYouTubeVideo(videoUrl, mode, lang, onProgress) {
