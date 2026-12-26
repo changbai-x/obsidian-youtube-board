@@ -1192,6 +1192,9 @@ class YouTubePlayerView extends ItemView {
     this.transcribeTimer = null;
     this.isTranscribing = false;
     this.overlayCleanups = [];
+    this.subSearchQuery = '';
+    this.subSearchMatchIdx = 0;
+    this.subMatchIndices = [];
   }
 
   registerOverlayCleanup(fn) {
@@ -1469,12 +1472,79 @@ class YouTubePlayerView extends ItemView {
     this.transcribePanelEl.style.display = 'none';
     if (this.transcribeState) this.renderTranscribePanel();
 
+    if (this.subtitleRes.lines.length > 0) {
+      const searchBar = vertical.createDiv({ cls: 'yt-sub-search-bar' });
+      const searchInput = searchBar.createEl('input', {
+        cls: 'yt-sub-search-input',
+        type: 'search',
+        attr: { placeholder: '搜索双语字幕关键词（Enter 下一条）...', 'aria-label': '搜索字幕关键词' }
+      });
+      searchInput.value = this.subSearchQuery || '';
+      const countEl = searchBar.createSpan({ cls: 'yt-sub-search-count', text: '' });
+      const prevBtn = searchBar.createEl('button', { text: '↑', attr: { type: 'button', title: '上一条匹配' } });
+      const nextBtn = searchBar.createEl('button', { text: '↓', attr: { type: 'button', title: '下一条匹配' } });
+      const clearBtn = searchBar.createEl('button', { text: '清空', attr: { type: 'button' } });
+
+      const syncUi = () => {
+        const total = this.subMatchIndices.length;
+        const hasQ = Boolean((this.subSearchQuery || '').trim());
+        countEl.textContent = hasQ ? (total > 0 ? `${this.subSearchMatchIdx + 1}/${total}` : '0 匹配') : '';
+        prevBtn.disabled = total === 0;
+        nextBtn.disabled = total === 0;
+        clearBtn.style.display = hasQ ? '' : 'none';
+      };
+      const jumpMatch = (delta) => {
+        const total = this.subMatchIndices.length;
+        if (!total) return;
+        this.subSearchMatchIdx = (this.subSearchMatchIdx + delta + total) % total;
+        const targetIdx = this.subMatchIndices[this.subSearchMatchIdx];
+        const targetEl = this.subRowEls[targetIdx];
+        this.userScrollPauseUntil = Date.now() + 6000;
+        this.subRowEls.forEach((el, i) => el.toggleClass('is-search-current', i === targetIdx));
+        if (targetEl && this.subListEl) {
+          const top = targetEl.offsetTop - this.subListEl.offsetTop;
+          this.subListEl.scrollTo({ top: Math.max(0, top - (this.subListEl.clientHeight - targetEl.offsetHeight) / 2), behavior: 'smooth' });
+        }
+        syncUi();
+      };
+      searchInput.addEventListener('input', () => {
+        this.subSearchQuery = searchInput.value;
+        this.subSearchMatchIdx = 0;
+        this.renderSubtitleRows();
+        syncUi();
+      });
+      searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          jumpMatch(e.shiftKey ? -1 : 1);
+        } else if (e.key === 'Escape' && this.subSearchQuery) {
+          e.preventDefault();
+          this.subSearchQuery = '';
+          searchInput.value = '';
+          this.subSearchMatchIdx = 0;
+          this.renderSubtitleRows();
+          syncUi();
+        }
+      });
+      prevBtn.addEventListener('click', () => jumpMatch(-1));
+      nextBtn.addEventListener('click', () => jumpMatch(1));
+      clearBtn.addEventListener('click', () => {
+        this.subSearchQuery = '';
+        searchInput.value = '';
+        this.subSearchMatchIdx = 0;
+        this.renderSubtitleRows();
+        syncUi();
+      });
+      this._syncSubSearchUi = syncUi;
+    }
+
     this.subListEl = vertical.createDiv({ cls: 'yt-sub-list' });
     const pauseScroll = () => { this.userScrollPauseUntil = Date.now() + 6000; };
     this.subListEl.addEventListener('wheel', pauseScroll, { passive: true });
     this.subListEl.addEventListener('touchmove', pauseScroll, { passive: true });
     this.subListEl.addEventListener('mousedown', pauseScroll, { passive: true });
     this.renderSubtitleRows();
+    this._syncSubSearchUi?.();
   }
 
   renderSubtitleRows() {
@@ -1490,9 +1560,19 @@ class YouTubePlayerView extends ItemView {
       return;
     }
 
+    const q = String(this.subSearchQuery || '').trim().toLowerCase();
+    this.subMatchIndices = [];
+
     lines.forEach((line, idx) => {
+      const textStr = String(line.content || '');
+      const isMatch = q ? textStr.toLowerCase().includes(q) : false;
+      if (isMatch) this.subMatchIndices.push(idx);
       const row = this.subListEl.createDiv({ cls: 'yt-sub-row' });
       if (idx === this.activeSubIdx) row.addClass('is-active');
+      if (isMatch) row.addClass('is-search-match');
+      if (isMatch && this.subMatchIndices.length - 1 === this.subSearchMatchIdx) {
+        row.addClass('is-search-current');
+      }
       this.subRowEls.push(row);
 
       const timeLabel = formatDuration(line.from) || '0:00';
@@ -1504,7 +1584,24 @@ class YouTubePlayerView extends ItemView {
         }
       };
       topLine.createSpan({ cls: 'yt-sub-time', text: timeLabel }).addEventListener('click', seek);
-      topLine.createSpan({ cls: 'yt-sub-text', text: line.content }).addEventListener('click', seek);
+      const textEl = topLine.createSpan({ cls: 'yt-sub-text' });
+      if (isMatch) {
+        const lower = textStr.toLowerCase();
+        let pos = 0;
+        while (pos < textStr.length) {
+          const hit = lower.indexOf(q, pos);
+          if (hit === -1) {
+            textEl.appendText(textStr.slice(pos));
+            break;
+          }
+          if (hit > pos) textEl.appendText(textStr.slice(pos, hit));
+          textEl.createEl('mark', { cls: 'yt-sub-mark', text: textStr.slice(hit, hit + q.length) });
+          pos = hit + q.length;
+        }
+      } else {
+        textEl.setText(textStr);
+      }
+      textEl.addEventListener('click', seek);
 
       const savedThought = this.thoughtsByTime.get(timeLabel) || '';
       const btn = topLine.createEl('button', { text: savedThought ? '改想法' : '写想法' });
