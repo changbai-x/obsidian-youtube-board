@@ -1276,8 +1276,13 @@ class YouTubePlayerView extends ItemView {
     root.empty();
 
     const toolbar = root.createDiv({ cls: 'yt-player-toolbar' });
+    this.registerPlayerShortcuts(root);
     toolbar.createDiv({ cls: 'yt-player-title', text: this.detail.title });
     const actions = toolbar.createDiv({ cls: 'yt-player-actions' });
+    const focusBtn = actions.createEl('button', {
+      text: '专注阅读',
+      attr: { type: 'button', 'aria-pressed': String(Boolean(this.readingFocus)) }
+    });
     const curWatch = this.plugin.getWatchState(this.detail.videoId, this.detail.duration);
     const doneBtn = actions.createEl('button', {
       text: curWatch.completed ? '✓ 已看完' : '标已看完',
@@ -1301,6 +1306,16 @@ class YouTubePlayerView extends ItemView {
     backBtn.addEventListener('click', () => void this.plugin.activateBoardView());
 
     const vertical = root.createDiv({ cls: 'yt-player-vertical' });
+    const applyFocus = () => {
+      vertical.toggleClass('is-reading-focus', Boolean(this.readingFocus));
+      focusBtn.setAttr('aria-pressed', String(Boolean(this.readingFocus)));
+      focusBtn.title = this.readingFocus ? '恢复常规画面高度' : '缩小画面，为双语字幕腾出空间';
+    };
+    focusBtn.addEventListener('click', () => {
+      this.readingFocus = !this.readingFocus;
+      applyFocus();
+    });
+    applyFocus();
     const stage = vertical.createDiv({ cls: 'yt-video-stage' });
     if (this.detail.streamUrl) {
       const video = stage.createEl('video', {
@@ -1431,6 +1446,9 @@ class YouTubePlayerView extends ItemView {
       });
       speedBtns.push([b, rate]);
     }
+    this._applySpeedUi = (nextRate) => {
+      for (const [btn, r] of speedBtns) btn.toggleClass('is-active', Math.abs(r - nextRate) < 0.01);
+    };
     const followLabel = subActions.createEl('label', { cls: 'yt-follow-label' });
     const cb = followLabel.createEl('input', { type: 'checkbox' });
     cb.checked = this.autoFollow;
@@ -1553,6 +1571,50 @@ class YouTubePlayerView extends ItemView {
         row.createDiv({ cls: 'yt-sub-thought', text: `💭 ${savedThought}` });
       }
     });
+  }
+
+  registerPlayerShortcuts(root) {
+    if (!root || typeof root.addEventListener !== 'function') return;
+    if (typeof root.tabIndex === 'number' && root.tabIndex < 0) root.tabIndex = -1;
+    const speedRates = [0.75, 1, 1.25, 1.5, 2];
+    const onKeyDown = (e) => {
+      const tag = String(e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === ' ' && this.videoEl) {
+        e.preventDefault();
+        if (this.videoEl.paused) void this.videoEl.play().catch(() => undefined);
+        else this.videoEl.pause();
+      } else if (e.key === 'ArrowLeft' && this.videoEl) {
+        e.preventDefault();
+        this.videoEl.currentTime = Math.max(0, Number(this.videoEl.currentTime || 0) - 5);
+      } else if (e.key === 'ArrowRight' && this.videoEl) {
+        e.preventDefault();
+        const maxDur = Number(this.videoEl.duration || this.detail?.duration || 0);
+        const target = Number(this.videoEl.currentTime || 0) + 5;
+        this.videoEl.currentTime = maxDur > 0 ? Math.min(maxDur, target) : target;
+      } else if ((e.key === '[' || e.key === ']') && this.videoEl) {
+        e.preventDefault();
+        const cur = Number(this.plugin.settings.playbackRate || 1);
+        let idx = speedRates.findIndex((r) => Math.abs(r - cur) < 0.01);
+        if (idx === -1) idx = 1;
+        const nextRate = speedRates[e.key === ']' ? Math.min(speedRates.length - 1, idx + 1) : Math.max(0, idx - 1)];
+        this.plugin.settings.playbackRate = nextRate;
+        void this.plugin.saveSettings();
+        this.videoEl.playbackRate = nextRate;
+        this._applySpeedUi?.(nextRate);
+        new Notice(`播放倍速：${nextRate}x`, 1200);
+      } else if (e.shiftKey && String(e.key).toLowerCase() === 'n') {
+        const lines = this.subtitleRes.lines || [];
+        if (lines.length === 0) return;
+        e.preventDefault();
+        this.editingIdx = this.activeSubIdx >= 0 ? this.activeSubIdx : 0;
+        this.pauseForEdit();
+        this.renderSubtitleRows();
+      }
+    };
+    root.addEventListener('keydown', onKeyDown);
+    this.registerOverlayCleanup(() => root.removeEventListener('keydown', onKeyDown));
   }
 
   pauseForEdit() {
@@ -1779,6 +1841,17 @@ class YouTubeBoardPlugin extends Plugin {
       updatedAt: Date.now()
     };
     await this.saveSettings();
+    if (completedOverride !== null) {
+      try {
+        const leaves = this.app?.workspace?.getLeavesOfType?.(VIEW_TYPE_YT_BOARD) || [];
+        for (const leaf of leaves) {
+          if (typeof leaf?.view?.render === 'function') {
+            leaf.view.scanLocalNotes?.();
+            leaf.view.render();
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   async saveSettings() {

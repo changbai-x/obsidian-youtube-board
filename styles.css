@@ -370,6 +370,10 @@
   flex-shrink: 0;
 }
 
+.yt-player-vertical.is-reading-focus .yt-video-stage {
+  max-height: clamp(116px, 21vh, 200px);
+}
+
 .yt-native-video {
   width: 100%;
   height: 100%;
