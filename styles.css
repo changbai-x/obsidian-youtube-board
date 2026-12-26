@@ -682,3 +682,70 @@
   height: 100%;
   background: var(--interactive-accent);
 }
+
+.yt-cover-btn {
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: pointer;
+  text-align: left;
+  height: auto;
+}
+
+.yt-cover-play {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 0.8em;
+  pointer-events: none;
+  opacity: 0.88;
+}
+
+.yt-cover-btn:hover .yt-cover-play {
+  opacity: 1;
+  background: rgba(220, 38, 38, 0.9);
+}
+
+.yt-filter-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.yt-filter-pill {
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.78em;
+  line-height: 1.4;
+  height: auto;
+  cursor: pointer;
+}
+
+.yt-filter-pill:hover {
+  color: var(--text-normal);
+  border-color: var(--interactive-accent);
+}
+
+.yt-filter-pill.is-active {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}

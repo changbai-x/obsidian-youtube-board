@@ -666,6 +666,7 @@ class YouTubeBoardView extends ItemView {
     this.plugin = plugin;
     this.activeTab = plugin.settings.defaultTab || 'watchlater';
     this.searchQuery = '';
+    this.statusFilter = 'all';
     this.itemsByTab = new Map();
     this.localNotes = [];
     this.localById = new Map();
@@ -1000,20 +1001,53 @@ class YouTubeBoardView extends ItemView {
     }
 
     const raw = this.itemsByTab.get(this.activeTab) || [];
+    const matchesStatus = (item, filter) => {
+      if (!filter || filter === 'all') return true;
+      if (filter === 'saved') return Boolean(this.localById.get(item.videoId));
+      const w = this.plugin.getWatchState(item.videoId, item.duration);
+      if (filter === 'done') return Boolean(w.completed);
+      if (filter === 'doing') return !w.completed && w.progress > 0;
+      if (filter === 'todo') return !w.completed && w.progress <= 0;
+      return true;
+    };
+    if (raw.length > 0) {
+      const pills = scrollEl.createDiv({ cls: 'yt-filter-pills' });
+      for (const [id, label] of [
+        ['all', '全部'],
+        ['todo', '未开始看'],
+        ['doing', '学习中'],
+        ['done', '已看完'],
+        ['saved', '已入库']
+      ]) {
+        const cnt = id === 'all' ? raw.length : raw.filter((x) => matchesStatus(x, id)).length;
+        const pBtn = pills.createEl('button', {
+          cls: `yt-filter-pill${(this.statusFilter || 'all') === id ? ' is-active' : ''}`,
+          text: `${label} (${cnt})`,
+          attr: { type: 'button', 'aria-pressed': String((this.statusFilter || 'all') === id) }
+        });
+        pBtn.addEventListener('click', () => {
+          this.statusFilter = id;
+          this.renderScrollBody(scrollEl);
+        });
+      }
+    }
     const q = this.searchQuery.trim().toLowerCase();
-    const items = q
-      ? raw.filter((i) => i.title.toLowerCase().includes(q) || i.channel.toLowerCase().includes(q))
-      : raw;
+    const statusFilter = this.statusFilter || 'all';
+    const items = raw.filter((i) => {
+      if (q && !i.title.toLowerCase().includes(q) && !i.channel.toLowerCase().includes(q)) return false;
+      return matchesStatus(i, statusFilter);
+    });
 
     if (items.length === 0) {
       const empty = scrollEl.createDiv({ cls: 'yt-empty' });
       if (this.loading) {
         empty.createEl('p', { text: '正在拉取 YouTube 视频...' });
-      } else if (raw.length > 0 && q) {
-        empty.createEl('p', { text: `当前已加载 ${raw.length} 条视频，没有匹配「${this.searchQuery.trim()}」的结果。` });
-        const resetBtn = empty.createEl('button', { text: '清空搜索条件' });
+      } else if (raw.length > 0 && (q || statusFilter !== 'all')) {
+        empty.createEl('p', { text: `当前已加载 ${raw.length} 条视频，没有符合当前筛选条件的结果。` });
+        const resetBtn = empty.createEl('button', { text: '重置筛选条件' });
         resetBtn.addEventListener('click', () => {
           this.searchQuery = '';
+          this.statusFilter = 'all';
           this.render();
         });
       } else if (this.lastMissingDeps) {
@@ -1046,7 +1080,12 @@ class YouTubeBoardView extends ItemView {
     const grid = scrollEl.createDiv({ cls: 'yt-grid' });
     for (const item of items) {
       const card = grid.createDiv({ cls: 'yt-card' });
-      const coverWrap = card.createDiv({ cls: 'yt-cover-wrap' });
+      const coverWrap = card.createEl('button', {
+        cls: 'yt-cover-wrap yt-cover-btn',
+        attr: { type: 'button', title: `播放：${item.title}`, 'aria-label': `播放：${item.title}` }
+      });
+      coverWrap.addEventListener('click', () => void this.plugin.openPlayer(item));
+      coverWrap.createSpan({ cls: 'yt-cover-play', text: '▶' });
       const img = coverWrap.createEl('img', {
         cls: 'yt-cover-img',
         attr: { src: item.cover, alt: item.title, loading: 'lazy', referrerpolicy: 'no-referrer' }
@@ -1084,9 +1123,17 @@ class YouTubeBoardView extends ItemView {
       noteBtn.addEventListener('click', async () => {
         if (savedPath) await this.app.workspace.openLinkText(savedPath, '', true);
         else {
-          await this.plugin.createNoteFromVideo(item);
-          this.scanLocalNotes();
-          this.render();
+          if (noteBtn.disabled) return;
+          noteBtn.disabled = true;
+          noteBtn.textContent = '保存中...';
+          try {
+            await this.plugin.createNoteFromVideo(item);
+            this.scanLocalNotes();
+            this.render();
+          } finally {
+            noteBtn.disabled = false;
+            if (!this.localById.get(item.videoId)) noteBtn.textContent = '存为笔记';
+          }
         }
       });
       const toggleDoneBtn = actions.createEl('button', {
