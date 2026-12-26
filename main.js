@@ -66,6 +66,32 @@ function formatDateYMD(date = new Date()) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+function formatSrtTimestamp(seconds) {
+  const safe = Math.max(0, Number(seconds || 0));
+  const totalMs = Math.round(safe * 1000);
+  const h = Math.floor(totalMs / 3600000);
+  const m = Math.floor((totalMs % 3600000) / 60000);
+  const s = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  const pad = (n, len = 2) => String(n).padStart(len, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
+}
+
+function buildSrtFromLines(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return '';
+  return lines
+    .map((line, idx) => {
+      const from = Number(line?.from || 0);
+      const nextFrom = idx + 1 < lines.length ? Number(lines[idx + 1]?.from || 0) : 0;
+      let to = Number(line?.to || 0);
+      if (!Number.isFinite(to) || to <= from) {
+        to = nextFrom > from ? nextFrom : from + 2.5;
+      }
+      return `${idx + 1}\n${formatSrtTimestamp(from)} --> ${formatSrtTimestamp(to)}\n${String(line?.content || '').trim()}`;
+    })
+    .join('\n\n') + '\n';
+}
+
 function parseSavedThoughts(mdText) {
   const map = new Map();
   if (!mdText) return map;
@@ -1377,6 +1403,8 @@ class YouTubePlayerView extends ItemView {
     saveBtn.addEventListener('click', () => void this.plugin.saveVideoNote(this.detail, this.subtitleRes, this.thoughtsByTime, true));
     const regenBtn = actions.createEl('button', { text: '重生成字幕' });
     regenBtn.addEventListener('click', () => this.openTranscribeChoice());
+    const srtBtn = actions.createEl('button', { text: '导出 SRT' });
+    srtBtn.addEventListener('click', () => this.exportCurrentSrt());
     const extBtn = actions.createEl('button', { text: '外部打开' });
     extBtn.addEventListener('click', () => window.open(this.detail.url, '_blank'));
     const backBtn = actions.createEl('button', { text: '返回看板' });
@@ -1831,6 +1859,28 @@ class YouTubePlayerView extends ItemView {
     if (this.subRowEls[hit]) {
       this.subRowEls[hit].addClass('is-active');
       this.scrollToActiveSubtitle(false);
+    }
+  }
+
+  exportCurrentSrt() {
+    const lines = this.subtitleRes?.lines || [];
+    if (!lines.length) {
+      new Notice('当前视频暂无可导出的字幕');
+      return;
+    }
+    const srt = buildSrtFromLines(lines);
+    const name = `${sanitizeFileName(this.detail?.title || this.videoItem?.videoId || 'youtube-subtitles')}.srt`;
+    try {
+      const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = this.contentEl.ownerDocument.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      new Notice(`✅ 已导出字幕文件：${name}`);
+    } catch (err) {
+      new Notice(`导出 SRT 失败：${err instanceof Error ? err.message : String(err)}`, 5000);
     }
   }
 
@@ -2524,6 +2574,50 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('笔记保存目录')
       .addText((t) => t.setValue(this.plugin.settings.saveFolder || '').onChange(async (v) => { this.plugin.settings.saveFolder = v.trim() || DEFAULT_SETTINGS.saveFolder; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('按频道创建子目录')
+      .setDesc('开启后保存到「保存目录/<频道名>/<视频标题>.md」')
+      .addToggle((tg) => tg.setValue(Boolean(this.plugin.settings.groupByChannel)).onChange(async (v) => { this.plugin.settings.groupByChannel = v; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('默认打开的 Tab')
+      .addDropdown((dd) =>
+        dd
+          .addOption('daily', '每日推荐')
+          .addOption('watchlater', '稍后再看')
+          .addOption('history', '历史记录')
+          .addOption('liked', '已赞视频')
+          .addOption('subscriptions', '订阅动态')
+          .addOption('stats', '统计与本地')
+          .setValue(this.plugin.settings.defaultTab || 'daily')
+          .onChange(async (val) => {
+            this.plugin.settings.defaultTab = val;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName('每页拉取视频数')
+      .addSlider((slider) =>
+        slider
+          .setLimits(12, 48, 4)
+          .setValue(Number(this.plugin.settings.pageSize || 24))
+          .setDynamicTooltip()
+          .onChange(async (val) => {
+            this.plugin.settings.pageSize = val;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName('管理每日推荐屏蔽清单')
+      .setDesc(`当前已屏蔽 ${(this.plugin.settings.dailyBlockedChannels || []).length} 个频道、${(this.plugin.settings.dailyBlockedIds || []).length} 个视频。`)
+      .addButton((btn) =>
+        btn.setButtonText('打开管理').onClick(() => {
+          new YouTubeBlockedModal(this.app, this.plugin, () => this.display()).open();
+        })
+      );
 
     new Setting(containerEl)
       .setName('每日推荐兴趣主题')

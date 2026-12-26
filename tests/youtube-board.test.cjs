@@ -21,13 +21,15 @@ const helpers = new Function(
     extractFn('sanitizeFileName'),
     extractFn('formatDuration'),
     extractFn('formatDateYMD'),
+    extractFn('formatSrtTimestamp'),
+    extractFn('buildSrtFromLines'),
     extractFn('parseSavedThoughts'),
     extractFn('ytBlockFingerprint'),
     extractFn('checkYtNoteIdentity'),
     extractFn('buildYtNoteBlock'),
     extractFn('mergeYtNoteBlock'),
     extractFn('parseSavedTranscript'),
-    'return { sanitizeFileName, formatDuration, formatDateYMD, parseSavedThoughts, ytBlockFingerprint, checkYtNoteIdentity, buildYtNoteBlock, mergeYtNoteBlock, parseSavedTranscript };'
+    'return { sanitizeFileName, formatDuration, formatDateYMD, formatSrtTimestamp, buildSrtFromLines, parseSavedThoughts, ytBlockFingerprint, checkYtNoteIdentity, buildYtNoteBlock, mergeYtNoteBlock, parseSavedTranscript };'
   ].join('\n')
 )();
 
@@ -114,4 +116,15 @@ test('managed note block preserves handwritten body, orphan thoughts and rejects
 
   const handEdited = original.replace('Intro', 'HandEditedIntro');
   assert.throws(() => helpers.mergeYtNoteBlock(handEdited, b2), /手改/);
+});
+
+test('formatSrtTimestamp and buildSrtFromLines export valid bilingual SRT', () => {
+  assert.equal(helpers.formatSrtTimestamp(0), '00:00:00,000');
+  assert.equal(helpers.formatSrtTimestamp(125.678), '00:02:05,678');
+  const srt = helpers.buildSrtFromLines([
+    { from: 0, to: 2.2, content: 'Hello｜你好' },
+    { from: 2.5, to: 2.5, content: 'World｜世界' }
+  ]);
+  assert.match(srt, /1\n00:00:00,000 --> 00:00:02,200\nHello｜你好/);
+  assert.match(srt, /2\n00:00:02,500 --> 00:00:05,000\nWorld｜世界/);
 });
