@@ -38,7 +38,7 @@ const DEFAULT_SETTINGS = {
   cloudAsrBaseUrl: 'http://127.0.0.1:3425/v1',
   cloudAsrApiKey: 'magpie-local',
   cloudAsrModel: 'minimax-code/MiniMax-Transcribe',
-  translateModel: 'group/dispatch-free-text',
+  translateModel: 'auto/glm-5.3-flash',
   whisperBinPath: '/home/changbai/.local/share/whisper-cpp/whisper-cli',
   whisperModelPath: '/home/changbai/.local/share/whisper-cpp/ggml-base-q5_1.bin',
   whisperLanguage: 'auto'
@@ -2419,7 +2419,14 @@ class YouTubeBoardPlugin extends Plugin {
       timeoutPromise
     ]);
     if (resp.status < 200 || resp.status >= 300) {
-      throw new Error(`AI 接口报错 (${resp.status})：${String(resp.text || '').slice(0, 120)}`);
+      const detail = String(resp.text || '').slice(0, 120);
+      if (resp.status === 404 && /knows no model/i.test(detail)) {
+        throw new Error(`AI 模型「${model}」不可用 (404)，请在设置页改为 auto/glm-5.3-flash 或其他可用模型`);
+      }
+      if (resp.status === 429) {
+        throw new Error(`AI 模型「${model}」额度受限 (429)，可在设置页切换为 auto/glm-5.3-flash 或 auto/glm-5.3`);
+      }
+      throw new Error(`AI 接口报错 (${resp.status})：${detail}`);
     }
     const content = String(resp.json?.choices?.[0]?.message?.content || '').trim();
     if (!content) throw new Error('AI 返回了空总结');
@@ -2844,7 +2851,7 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('每日推荐开启 AI 精排与推荐理由')
-      .setDesc('默认复用本机 Magpie 零成本文本组 group/dispatch-free-text，失败自动回退')
+      .setDesc('默认复用本机 Magpie 零成本文本组 auto/glm-5.3-flash，失败自动回退')
       .addToggle((tg) => tg.setValue(Boolean(this.plugin.settings.dailyAiRerank)).onChange(async (v) => { this.plugin.settings.dailyAiRerank = v; await this.plugin.saveSettings(); }));
 
     new Setting(containerEl)
@@ -2857,7 +2864,7 @@ class YouTubeBoardSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('字幕 AI 翻译模型名')
-      .setDesc('默认复用 Magpie 零成本文本组 group/dispatch-free-text')
+      .setDesc('默认复用 Magpie 零成本文本组 auto/glm-5.3-flash（兼用于 AI 总结与每日推荐精排）')
       .addText((t) => t.setValue(this.plugin.settings.translateModel || DEFAULT_SETTINGS.translateModel).onChange(async (v) => { this.plugin.settings.translateModel = v.trim() || DEFAULT_SETTINGS.translateModel; await this.plugin.saveSettings(); }));
   }
 }
