@@ -1011,6 +1011,18 @@ class YouTubePlayerView extends ItemView {
     this.transcribeState = null;
     this.transcribeTimer = null;
     this.isTranscribing = false;
+    this.overlayCleanups = [];
+  }
+
+  registerOverlayCleanup(fn) {
+    if (typeof fn === 'function') this.overlayCleanups.push(fn);
+  }
+
+  flushOverlayCleanups() {
+    while (this.overlayCleanups.length > 0) {
+      const fn = this.overlayCleanups.pop();
+      try { fn(); } catch (_) {}
+    }
   }
 
   getViewType() { return VIEW_TYPE_YT_PLAYER; }
@@ -1031,7 +1043,9 @@ class YouTubePlayerView extends ItemView {
   }
 
   async onClose() {
+    this.loadToken++;
     this.stopTranscribeTimer();
+    this.flushOverlayCleanups();
     if (this.videoEl) {
       this.videoEl.pause();
       this.videoEl.removeAttribute('src');
@@ -1077,6 +1091,7 @@ class YouTubePlayerView extends ItemView {
   }
 
   renderVertical() {
+    this.flushOverlayCleanups();
     const root = this.contentEl;
     root.empty();
 
@@ -1180,7 +1195,18 @@ class YouTubePlayerView extends ItemView {
         dd.toggleClass('is-open', !dd.hasClass('is-open'));
       });
       const closeMenu = () => dd.removeClass('is-open');
-      this.contentEl.addEventListener('click', closeMenu, { once: false });
+      const onDocClick = (e) => {
+        if (!dd.contains(e.target)) closeMenu();
+      };
+      const onEscKey = (e) => {
+        if (e.key === 'Escape') closeMenu();
+      };
+      this.contentEl.addEventListener('click', onDocClick);
+      document.addEventListener('keydown', onEscKey, true);
+      this.registerOverlayCleanup(() => {
+        this.contentEl.removeEventListener('click', onDocClick);
+        document.removeEventListener('keydown', onEscKey, true);
+      });
       for (const tr of tracks) {
         const item = menu.createEl('button', { cls: 'yt-dropdown-item', text: tr.langDoc || tr.lang });
         if (tr.lang === this.subtitleRes.lang && !this.subtitleRes.isBilingual) item.addClass('is-active');
