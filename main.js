@@ -78,6 +78,86 @@ function parseSavedThoughts(mdText) {
   return map;
 }
 
+function ytBlockFingerprint(text) {
+  let value = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    value = Math.imul(value ^ text.charCodeAt(i), 16777619);
+  }
+  return (value >>> 0).toString(16).padStart(8, '0');
+}
+
+function checkYtNoteIdentity(note, detail) {
+  const fmMatch = String(note || '').match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const fm = fmMatch ? fmMatch[1] : '';
+  let existingId = '';
+  const idMatch = fm.match(/^videoId:\s*"?([^"\r\n]+)"?/m);
+  if (idMatch) existingId = idMatch[1].trim();
+  if (!existingId) {
+    const srcMatch = fm.match(/^source:\s*([^\r\n]+)/m);
+    const vMatch = srcMatch ? srcMatch[1].match(/[?&]v=([A-Za-z0-9_-]{11})/) : null;
+    if (vMatch) existingId = vMatch[1];
+  }
+  if (!existingId) {
+    throw new Error('同名笔记缺少 videoId 身份标记，已停止覆盖以保护现有内容。');
+  }
+  if (detail?.videoId && existingId !== detail.videoId) {
+    throw new Error(`同名笔记属于另一视频（${existingId}），已停止写入。`);
+  }
+}
+
+function buildYtNoteBlock(subtitleRes, thoughtsByTime) {
+  const lines = Array.isArray(subtitleRes?.lines) ? subtitleRes.lines : [];
+  const usedTimes = new Set();
+  const body = lines.length
+    ? lines.map((l) => {
+        const t = formatDuration(l.from) || '0:00';
+        usedTimes.add(t);
+        const thought = thoughtsByTime?.get(t);
+        return thought
+          ? `**${t}** · ${l.content}\n\n> 💭 我的想法：${thought.replace(/\r?\n/g, '\n> ')}`
+          : `**${t}** · ${l.content}`;
+      }).join('\n\n')
+    : '> 暂无字幕。';
+  const orphans = [];
+  if (thoughtsByTime && typeof thoughtsByTime.entries === 'function') {
+    for (const [t, val] of thoughtsByTime.entries()) {
+      if (!usedTimes.has(t) && String(val || '').trim()) {
+        orphans.push(`- **${t}**：${String(val).trim().replace(/\r?\n/g, ' ')}`);
+      }
+    }
+  }
+  const fullBody = orphans.length
+    ? `${body}\n\n### 原时间点未匹配的想法\n\n${orphans.join('\n')}`
+    : body;
+  return `<!-- yt-board:start v1 ${ytBlockFingerprint(fullBody)} -->\n${fullBody}\n<!-- yt-board:end -->`;
+}
+
+function mergeYtNoteBlock(note, block) {
+  const markers = [...note.matchAll(/^<!-- yt-board:(?:start\b[^\r\n]*|end -->)[ \t]*\r?$/gm)];
+  if (markers.length > 0) {
+    if (markers.length !== 2) throw new Error('看板字幕区标记不完整，已停止写入以保护笔记。');
+    const [start, end] = markers;
+    const header = start[0].trim().match(/^<!-- yt-board:start v1 ([a-f0-9]{8}) -->$/);
+    if (!header || end[0].trim() !== '<!-- yt-board:end -->') {
+      throw new Error('看板字幕区标记格式异常，已停止写入以保护笔记。');
+    }
+    const existingBody = note.slice(start.index + start[0].length, end.index).replace(/\r\n/g, '\n').slice(1, -1);
+    if (ytBlockFingerprint(existingBody) !== header[1]) {
+      throw new Error('检测到你手改了字幕托管区，已停止自动覆盖。');
+    }
+    return note.slice(0, start.index) + block + note.slice(end.index + end[0].trimEnd().length);
+  }
+  const trMatch = note.match(/^## Transcript[ \t]*\r?\n/m);
+  if (!trMatch) {
+    return `${note.replace(/\s*$/, '')}\n\n## Transcript\n\n${block}\n`;
+  }
+  const afterStart = trMatch.index + trMatch[0].length;
+  const rest = note.slice(afterStart);
+  const nextH2 = rest.match(/^## [^\r\n]+/m);
+  const endIdx = nextH2 ? afterStart + nextH2.index : note.length;
+  return `${note.slice(0, afterStart)}\n${block}\n\n${note.slice(endIdx).replace(/^\r?\n+/, '')}`;
+}
+
 function parseSavedTranscript(mdText) {
   if (!mdText) return { lang: '', lines: [] };
   const langMatch = mdText.match(/^subtitle_lang:\s*"?([^"\n]+)"?/m);
@@ -1694,16 +1774,7 @@ class YouTubeBoardPlugin extends Plugin {
   async saveVideoNote(detail, subtitleRes, thoughtsByTime, openAfter = false) {
     const { dir, filePath } = this.getNotePath(detail);
     await this.ensureFolder(dir);
-    const lines = subtitleRes?.lines || [];
-    const transcript = lines.length
-      ? lines.map((l) => {
-          const t = formatDuration(l.from);
-          const thought = thoughtsByTime?.get(t);
-          return thought
-            ? `**${t}** · ${l.content}\n\n> 💭 我的想法：${thought.replace(/\n/g, '\n> ')}`
-            : `**${t}** · ${l.content}`;
-        }).join('\n\n')
-      : '> 暂无字幕。';
+    const block = buildYtNoteBlock(subtitleRes, thoughtsByTime);
 
     const content = [
       '---',
@@ -1732,15 +1803,23 @@ class YouTubeBoardPlugin extends Plugin {
       '',
       '## Transcript',
       '',
-      transcript,
+      block,
       ''
     ].filter((x) => x !== null).join('\n');
 
     const ex = this.app.vault.getAbstractFileByPath(filePath);
-    if (ex instanceof TFile) await this.app.vault.modify(ex, content);
-    else await this.app.vault.create(filePath, content);
-    new Notice(`✅ 已保存笔记：${filePath}`);
+    if (ex instanceof TFile) {
+      const oldText = await this.app.vault.read(ex);
+      checkYtNoteIdentity(oldText, detail);
+      const merged = mergeYtNoteBlock(oldText, block);
+      await this.app.vault.modify(ex, merged);
+      new Notice(`✅ 已安全更新字幕区（保留手写正文）：${filePath}`);
+    } else {
+      await this.app.vault.create(filePath, content);
+      new Notice(`✅ 已保存笔记：${filePath}`);
+    }
     if (openAfter) await this.app.workspace.openLinkText(filePath, '', true);
+    return true;
   }
 
   async transcribeYouTubeVideo(videoUrl, mode, lang, onProgress) {

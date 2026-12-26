@@ -22,8 +22,12 @@ const helpers = new Function(
     extractFn('formatDuration'),
     extractFn('formatDateYMD'),
     extractFn('parseSavedThoughts'),
+    extractFn('ytBlockFingerprint'),
+    extractFn('checkYtNoteIdentity'),
+    extractFn('buildYtNoteBlock'),
+    extractFn('mergeYtNoteBlock'),
     extractFn('parseSavedTranscript'),
-    'return { sanitizeFileName, formatDuration, formatDateYMD, parseSavedThoughts, parseSavedTranscript };'
+    'return { sanitizeFileName, formatDuration, formatDateYMD, parseSavedThoughts, ytBlockFingerprint, checkYtNoteIdentity, buildYtNoteBlock, mergeYtNoteBlock, parseSavedTranscript };'
   ].join('\n')
 )();
 
@@ -86,4 +90,28 @@ test('watch progress tracks todo, doing and completed states', async () => {
   await p.updateWatchProgress('abc12345678', 550, 600, null);
   assert.equal(p.getWatchState('abc12345678', 600).completed, true);
   assert.equal(p.getWatchState('abc12345678', 600).percent, 100);
+});
+
+test('managed note block preserves handwritten body, orphan thoughts and rejects mismatched videoId', () => {
+  const b1 = helpers.buildYtNoteBlock(
+    { lines: [{ from: 0, content: 'Intro' }, { from: 60, content: 'Main' }] },
+    new Map([['0:00', '开场思考'], ['9:99', '旧时间点想法']])
+  );
+  assert.match(b1, /\*\*0:00\*\* · Intro/);
+  assert.match(b1, /开场思考/);
+  assert.match(b1, /原时间点未匹配的想法/);
+  assert.match(b1, /9:99/);
+
+  const original = `---\nvideoId: "vidAAA11111"\n---\n\n# My Note\n\n手写要点不可丢\n\n## Transcript\n\n${b1}\n\n## 我的总结\n\n保留总结\n`;
+  helpers.checkYtNoteIdentity(original, { videoId: 'vidAAA11111' });
+  assert.throws(() => helpers.checkYtNoteIdentity(original, { videoId: 'vidBBB22222' }), /另一视频/);
+
+  const b2 = helpers.buildYtNoteBlock({ lines: [{ from: 0, content: 'Updated Intro' }] }, new Map());
+  const merged = helpers.mergeYtNoteBlock(original, b2);
+  assert.match(merged, /手写要点不可丢/);
+  assert.match(merged, /保留总结/);
+  assert.match(merged, /Updated Intro/);
+
+  const handEdited = original.replace('Intro', 'HandEditedIntro');
+  assert.throws(() => helpers.mergeYtNoteBlock(handEdited, b2), /手改/);
 });
